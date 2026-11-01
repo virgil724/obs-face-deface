@@ -1,0 +1,51 @@
+/*
+ * Smooths detections over time and predicts where faces are "now".
+ *
+ * Detection results always describe a frame from the past, and BlazeFace drops
+ * faces for a frame or two during motion. Tracks therefore extrapolate across the
+ * pipeline latency and outlive a missed detection, because a mask that lingers is
+ * harmless while a mask that drops out shows the face.
+ */
+
+#pragma once
+
+#include "face-detector.hpp"
+
+#include <cstdint>
+#include <vector>
+
+struct TrackedFace {
+	float cx;
+	float cy;
+	float width;
+	float height;
+	float angle;
+};
+
+class FaceTracker {
+public:
+	void set_hold_ms(uint32_t ms) { hold_ns_ = static_cast<uint64_t>(ms) * 1000000ULL; }
+
+	// Batches must arrive in capture order; older ones are ignored.
+	void update(const DetectionBatch &batch);
+
+	// Faces predicted for `now_ns`. Expired tracks are dropped.
+	const std::vector<TrackedFace> &predict(uint64_t now_ns);
+
+	// Capture time of the newest batch, or 0 if none has arrived.
+	uint64_t last_capture_ns() const { return last_capture_ns_; }
+
+private:
+	struct Track {
+		float cx, cy, width, height, angle;
+		float vx, vy; // Normalized units per second.
+		float measured_x, measured_y;
+		uint64_t updated_ns;
+		bool matched;
+	};
+
+	std::vector<Track> tracks_;
+	std::vector<TrackedFace> predicted_;
+	uint64_t hold_ns_ = 500000000ULL;
+	uint64_t last_capture_ns_ = 0;
+};

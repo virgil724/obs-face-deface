@@ -1,0 +1,15 @@
+build*/
+out/
+.vs/
+.vscode/
+
+# Fetched by scripts/setup-deps.ps1
+external/mediapipe/
+data/models/
+
+# Built separately for libobs
+external/obs-studio/
+
+# Previous ONNX Runtime implementation, kept locally for reference
+legacy-onnx/
+external/onnxruntime/

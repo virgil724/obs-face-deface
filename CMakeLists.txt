@@ -1,0 +1,76 @@
+cmake_minimum_required(VERSION 3.21)
+
+project(obs-face-deface VERSION 0.0.1 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+  message(FATAL_ERROR "Only 64-bit Windows is supported")
+endif()
+
+add_compile_options(/utf-8 /W4 /permissive-)
+add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+
+# OBS-free detection and tracking, shared by the plugin and the tests.
+add_library(face-core STATIC
+  src/face-detector.cpp
+  src/face-tracker.cpp
+)
+target_include_directories(face-core PUBLIC src)
+
+set(MEDIAPIPE_DLL "${CMAKE_SOURCE_DIR}/external/mediapipe/libmediapipe.dll")
+if(NOT EXISTS "${MEDIAPIPE_DLL}")
+  message(FATAL_ERROR "Run scripts/setup-deps.ps1 first: ${MEDIAPIPE_DLL} is missing")
+endif()
+
+# ---- Tests ----
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(test_tracker tests/test_tracker.cpp)
+  target_link_libraries(test_tracker PRIVATE face-core)
+  add_test(NAME tracker COMMAND test_tracker)
+
+  add_executable(detector_smoke tests/detector_smoke.cpp)
+  target_link_libraries(detector_smoke PRIVATE face-core)
+endif()
+
+# ---- Plugin ----
+option(BUILD_PLUGIN "Build the OBS plugin" ON)
+if(NOT BUILD_PLUGIN)
+  return()
+endif()
+
+set(OBS_STUDIO_DIR "${CMAKE_SOURCE_DIR}/external/obs-studio" CACHE PATH "OBS Studio source tree, built for libobs")
+set(OBS_LIBRARY "${OBS_STUDIO_DIR}/build/libobs/Release/obs.lib" CACHE FILEPATH "obs.lib")
+if(NOT EXISTS "${OBS_LIBRARY}")
+  message(FATAL_ERROR "obs.lib not found at ${OBS_LIBRARY}. Set OBS_LIBRARY or OBS_STUDIO_DIR.")
+endif()
+
+add_library(${PROJECT_NAME} MODULE
+  src/plugin-main.cpp
+  src/face-deface-filter.cpp
+  src/mask-geometry.hpp
+)
+target_include_directories(${PROJECT_NAME} PRIVATE
+  "${OBS_STUDIO_DIR}/libobs"
+  "${OBS_STUDIO_DIR}/build/config"
+)
+target_link_libraries(${PROJECT_NAME} PRIVATE face-core "${OBS_LIBRARY}")
+target_compile_definitions(${PROJECT_NAME} PRIVATE PLUGIN_VERSION="${PROJECT_VERSION}")
+
+# Same layout as an OBS install, ready to copy.
+set(STAGE_DIR "${CMAKE_BINARY_DIR}/stage")
+set(STAGE_BIN "${STAGE_DIR}/obs-plugins/64bit")
+set(STAGE_DATA "${STAGE_DIR}/data/obs-plugins/${PROJECT_NAME}")
+add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${STAGE_BIN}" "${STAGE_DATA}"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:${PROJECT_NAME}>" "${MEDIAPIPE_DLL}" "${STAGE_BIN}"
+  COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/data" "${STAGE_DATA}"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${STAGE_DATA}/licenses"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/LICENSE" "${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.md" "${STAGE_DATA}/licenses"
+  COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_SOURCE_DIR}/external/mediapipe/LICENSE" "${STAGE_DATA}/licenses/mediapipe-LICENSE"
+  COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_SOURCE_DIR}/external/mediapipe/NOTICE" "${STAGE_DATA}/licenses/mediapipe-NOTICE"
+  VERBATIM
+)

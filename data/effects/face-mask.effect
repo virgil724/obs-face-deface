@@ -1,0 +1,132 @@
+// Shaders for the face mask, ported from Moblin's FaceEffect: a radial mask with a
+// soft edge blends the source with a "privacy image" (blur, pixellate, solid, ...).
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d privacy;
+uniform texture2d mask;
+
+uniform float2 texel;         // Downsample: source texel. Gaussian: one-texel step along the axis.
+uniform float sigma;          // Gaussian, in texels.
+uniform float2 image_size;    // Pixellate.
+uniform float block_size;     // Pixellate.
+uniform float inner_ratio;    // FaceMask: inner radius / outer radius.
+uniform float invert;         // Composite: 1 shows the privacy image outside the mask.
+
+sampler_state linear_clamp {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData v_out;
+	v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	v_out.uv = v_in.uv;
+	return v_out;
+}
+
+float4 PSDownsample(VertData v_in) : TARGET
+{
+	float2 d = texel;
+	return 0.25 * (image.Sample(linear_clamp, v_in.uv + float2(-d.x, -d.y)) +
+		       image.Sample(linear_clamp, v_in.uv + float2(d.x, -d.y)) +
+		       image.Sample(linear_clamp, v_in.uv + float2(-d.x, d.y)) +
+		       image.Sample(linear_clamp, v_in.uv + float2(d.x, d.y)));
+}
+
+// Radius 12 covers 3 sigma: the plugin downsamples until sigma is at most 4 texels.
+float4 PSGaussian(VertData v_in) : TARGET
+{
+	float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+	float total = 0.0;
+	for (int i = -12; i <= 12; i++) {
+		float x = float(i);
+		float weight = exp(-(x * x) / (2.0 * sigma * sigma));
+		sum += image.Sample(linear_clamp, v_in.uv + texel * x) * weight;
+		total += weight;
+	}
+	return sum / total;
+}
+
+// Averages each block. A single sample per block, as MTIPixellateFilter takes,
+// shimmers on live video.
+float4 PSPixellate(VertData v_in) : TARGET
+{
+	float2 block = floor(v_in.uv * image_size / block_size) * block_size;
+	float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+	for (int y = 0; y < 4; y++) {
+		for (int x = 0; x < 4; x++) {
+			float2 p = block + (float2(float(x), float(y)) + 0.5) * 0.25 * block_size;
+			sum += image.Sample(linear_clamp, p / image_size);
+		}
+	}
+	return sum / 16.0;
+}
+
+// Linear falloff between the radii, like CIRadialGradient. Premultiplied white so
+// that overlapping faces combine with "over" blending and never leave a seam.
+float4 PSFaceMask(VertData v_in) : TARGET
+{
+	float distance_from_center = length(v_in.uv - float2(0.5, 0.5)) * 2.0;
+	float a = saturate((1.0 - distance_from_center) / (1.0 - inner_ratio));
+	return float4(a, a, a, a);
+}
+
+float4 PSComposite(VertData v_in) : TARGET
+{
+	float m = mask.Sample(linear_clamp, v_in.uv).r;
+	m = lerp(m, 1.0 - m, invert);
+	return lerp(image.Sample(linear_clamp, v_in.uv), privacy.Sample(linear_clamp, v_in.uv), m);
+}
+
+technique Downsample
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSDownsample(v_in);
+	}
+}
+
+technique Gaussian
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSGaussian(v_in);
+	}
+}
+
+technique Pixellate
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSPixellate(v_in);
+	}
+}
+
+technique FaceMask
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSFaceMask(v_in);
+	}
+}
+
+technique Composite
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSComposite(v_in);
+	}
+}

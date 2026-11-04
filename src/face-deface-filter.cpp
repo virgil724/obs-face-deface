@@ -26,6 +26,7 @@
 #include <array>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -33,7 +34,12 @@
 
 namespace {
 
-enum class MaskType : long long { Blur = 0, Pixelate = 1, Solid = 2, Icon = 3, Background = 4 };
+enum class MaskType : long long { Blur = 0, Pixelate = 1, Solid = 2, Icon = 3, Background = 4, Source = 5 };
+
+bool is_sticker(MaskType type)
+{
+	return type == MaskType::Icon || type == MaskType::Source;
+}
 
 constexpr const char *kModelFull = "full";
 constexpr const char *kModelShort = "short";
@@ -44,6 +50,7 @@ constexpr int kMaxBlurLevels = 6;
 constexpr float kMaxBlurSigmaTexels = 4.0f;
 constexpr float kFallbackBlurStrength = 1.0f;
 constexpr uint64_t kStaleDetectionNs = 1000000000ULL;
+constexpr uint64_t kSourceLookupIntervalNs = 1000000000ULL;
 
 // A staged texture is ready to map without stalling after two frames.
 constexpr uint64_t kReadbackDelayFrames = 2;
@@ -91,12 +98,28 @@ struct Filter {
 	std::string icon_path;
 	std::string background_path;
 
+	// Another OBS source drawn on each face. Only the graphics thread touches
+	// the reference; filter_update hands over the wanted UUID through the mutex.
+	std::mutex sticker_mutex;
+	std::string sticker_wanted_uuid;
+	std::string sticker_uuid;
+	obs_weak_source_t *sticker_source = nullptr;
+	bool sticker_showing = false;
+	bool sticker_rendering = false;
+	uint64_t sticker_lookup_ns = 0;
+	gs_texrender_t *sticker_render = nullptr;
+
+	float sticker_offset_x = 0.0f;
+	float sticker_offset_y = 0.0f;
+	bool sticker_rotate = true;
+
 	MaskType mask_type = MaskType::Blur;
 	float strength = 1.0f;
 	uint32_t solid_color = 0;
 	float mask_scale = 1.0f;
 	bool invert = false;
 	bool fail_closed = true;
+	bool cover_no_face = false;
 	uint64_t interval_ns = 0;
 };
 
@@ -263,6 +286,7 @@ gs_texture_t *render_privacy(Filter *f, gs_texture_t *input, uint32_t width, uin
 			return render_background(f, width, height);
 		return render_blur(f, input, width, height, kFallbackBlurStrength);
 	case MaskType::Icon:
+	case MaskType::Source:
 		return render_blur(f, input, width, height, kFallbackBlurStrength);
 	case MaskType::Blur:
 		break;
@@ -272,7 +296,7 @@ gs_texture_t *render_privacy(Filter *f, gs_texture_t *input, uint32_t width, uin
 
 float mask_feather(MaskType type)
 {
-	return type == MaskType::Background || type == MaskType::Icon ? kFeatherTight : kFeatherSoft;
+	return type == MaskType::Background || is_sticker(type) ? kFeatherTight : kFeatherSoft;
 }
 
 gs_texture_t *render_mask(Filter *f, const std::vector<TrackedFace> &faces, bool cover_all, uint32_t width,
@@ -334,36 +358,140 @@ void draw_passthrough(gs_texture_t *input, uint32_t width, uint32_t height)
 	gs_enable_framebuffer_srgb(previous_srgb);
 }
 
-void draw_icons(Filter *f, const std::vector<TrackedFace> &faces, uint32_t width, uint32_t height)
+struct Sticker {
+	gs_texture_t *texture = nullptr;
+	uint32_t width = 0;
+	uint32_t height = 0;
+	// Rendered sources come out premultiplied; gs_image_file_init keeps straight alpha.
+	bool premultiplied = false;
+};
+
+void draw_stickers(Filter *f, const Sticker &sticker, const std::vector<TrackedFace> &faces, uint32_t width,
+		   uint32_t height)
 {
-	if (!f->icon.texture || faces.empty())
+	if (!sticker.texture || sticker.width == 0 || sticker.height == 0 || faces.empty())
 		return;
 
 	const bool previous_srgb = gs_framebuffer_srgb_enabled();
 	gs_enable_framebuffer_srgb(true);
 	gs_blend_state_push();
-	// gs_image_file_init keeps straight alpha.
-	gs_blend_function(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA);
+	gs_blend_function(sticker.premultiplied ? GS_BLEND_ONE : GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA);
 
 	gs_effect_t *base = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-	gs_effect_set_texture_srgb(gs_effect_get_param_by_name(base, "image"), f->icon.texture);
+	gs_effect_set_texture_srgb(gs_effect_get_param_by_name(base, "image"), sticker.texture);
 
-	const float aspect = static_cast<float>(f->icon.cx) / static_cast<float>(f->icon.cy);
+	const float aspect = static_cast<float>(sticker.width) / static_cast<float>(sticker.height);
 	for (const TrackedFace &face : faces) {
 		const IconPlacement placement = icon_placement(face, width, height, f->mask_scale);
 		const float draw_h = placement.height;
 		const float draw_w = draw_h * aspect;
 		gs_matrix_push();
 		gs_matrix_translate3f(placement.cx, placement.cy, 0.0f);
-		gs_matrix_rotaa4f(0.0f, 0.0f, 1.0f, placement.angle);
-		gs_matrix_translate3f(-draw_w * 0.5f, -draw_h * 0.5f, 0.0f);
-		draw_technique(base, "Draw", f->icon.texture, static_cast<uint32_t>(draw_w),
+		if (f->sticker_rotate)
+			gs_matrix_rotaa4f(0.0f, 0.0f, 1.0f, placement.angle);
+		// Offsets are fractions of the drawn height, along the sticker's own axes.
+		gs_matrix_translate3f(-draw_w * 0.5f + f->sticker_offset_x * draw_h,
+				      -draw_h * 0.5f + f->sticker_offset_y * draw_h, 0.0f);
+		draw_technique(base, "Draw", sticker.texture, static_cast<uint32_t>(draw_w),
 			       static_cast<uint32_t>(draw_h));
 		gs_matrix_pop();
 	}
 
 	gs_blend_state_pop();
 	gs_enable_framebuffer_srgb(previous_srgb);
+}
+
+void release_sticker_source(Filter *f)
+{
+	if (!f->sticker_source)
+		return;
+	if (f->sticker_showing) {
+		if (obs_source_t *source = obs_weak_source_get_source(f->sticker_source)) {
+			obs_source_dec_showing(source);
+			obs_source_release(source);
+		}
+		f->sticker_showing = false;
+	}
+	obs_weak_source_release(f->sticker_source);
+	f->sticker_source = nullptr;
+}
+
+// Resolves the chosen source on the graphics thread. The source may not exist
+// yet while a scene collection loads, or may be deleted later, so a missing
+// source is looked up again periodically.
+void tick_sticker_source(Filter *f)
+{
+	std::string wanted;
+	{
+		std::lock_guard<std::mutex> lock(f->sticker_mutex);
+		wanted = f->sticker_wanted_uuid;
+	}
+
+	if (wanted != f->sticker_uuid) {
+		release_sticker_source(f);
+		f->sticker_uuid = wanted;
+		f->sticker_lookup_ns = 0;
+	}
+
+	if (f->sticker_source) {
+		// A removed source can outlive its removal while something still holds it.
+		obs_source_t *source = obs_weak_source_get_source(f->sticker_source);
+		const bool gone = !source || obs_source_removed(source);
+		obs_source_release(source);
+		if (gone)
+			release_sticker_source(f);
+	}
+
+	if (f->sticker_source || f->sticker_uuid.empty())
+		return;
+
+	const uint64_t now_ns = os_gettime_ns();
+	if (f->sticker_lookup_ns != 0 && now_ns - f->sticker_lookup_ns < kSourceLookupIntervalNs)
+		return;
+	f->sticker_lookup_ns = now_ns;
+
+	obs_source_t *source = obs_get_source_by_uuid(f->sticker_uuid.c_str());
+	if (!source)
+		return;
+	if (source != obs_filter_get_parent(f->source)) {
+		f->sticker_source = obs_source_get_weak_source(source);
+		// Some sources, such as browser and game capture, only update while shown.
+		obs_source_inc_showing(source);
+		f->sticker_showing = true;
+	}
+	obs_source_release(source);
+}
+
+// The guard stops recursion when the chosen source shows this filter's parent.
+Sticker render_source_sticker(Filter *f)
+{
+	Sticker sticker;
+	if (!f->sticker_source || f->sticker_rendering)
+		return sticker;
+	obs_source_t *source = obs_weak_source_get_source(f->sticker_source);
+	if (!source)
+		return sticker;
+
+	const uint32_t width = obs_source_get_width(source);
+	const uint32_t height = obs_source_get_height(source);
+	if (width > 0 && height > 0) {
+		f->sticker_rendering = true;
+		gs_blend_state_push();
+		gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+		sticker.texture = render_to(f->sticker_render, width, height, [&] {
+			vec4 clear;
+			vec4_zero(&clear);
+			gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
+			obs_source_video_render(source);
+		});
+		gs_blend_state_pop();
+		f->sticker_rendering = false;
+		sticker.width = width;
+		sticker.height = height;
+		sticker.premultiplied = true;
+	}
+	obs_source_release(source);
+	return sticker;
 }
 
 void release_stages(Filter *f)
@@ -490,6 +618,7 @@ void filter_update(void *data, obs_data_t *settings)
 	f->mask_scale = static_cast<float>(obs_data_get_int(settings, "mask_scale")) / 100.0f;
 	f->invert = obs_data_get_bool(settings, "invert");
 	f->fail_closed = obs_data_get_bool(settings, "fail_closed");
+	f->cover_no_face = obs_data_get_bool(settings, "cover_no_face");
 	f->interval_ns = static_cast<uint64_t>(obs_data_get_int(settings, "detection_interval")) * 1000000ULL;
 	f->tracker.set_hold_ms(static_cast<uint32_t>(obs_data_get_int(settings, "hold_ms")));
 	f->worker->set_min_confidence(static_cast<float>(obs_data_get_int(settings, "confidence")) / 100.0f);
@@ -506,6 +635,16 @@ void filter_update(void *data, obs_data_t *settings)
 	if (icon_path.empty())
 		icon_path = module_file("icons/default.png");
 	load_image(f->icon, f->icon_path, f->mask_type == MaskType::Icon ? icon_path : std::string());
+
+	f->sticker_offset_x = static_cast<float>(obs_data_get_int(settings, "sticker_offset_x")) / 100.0f;
+	f->sticker_offset_y = static_cast<float>(obs_data_get_int(settings, "sticker_offset_y")) / 100.0f;
+	f->sticker_rotate = obs_data_get_bool(settings, "sticker_rotate");
+	{
+		std::lock_guard<std::mutex> lock(f->sticker_mutex);
+		f->sticker_wanted_uuid = f->mask_type == MaskType::Source
+						 ? std::string(obs_data_get_string(settings, "sticker_source"))
+						 : std::string();
+	}
 	load_image(f->background, f->background_path,
 		   f->mask_type == MaskType::Background ? std::string(obs_data_get_string(settings, "background_path"))
 							: std::string());
@@ -560,6 +699,8 @@ void filter_destroy(void *data)
 	gs_texrender_destroy(f->mask_render);
 	gs_texrender_destroy(f->privacy_render);
 	gs_texrender_destroy(f->blur_horizontal);
+	gs_texrender_destroy(f->sticker_render);
+	release_sticker_source(f);
 	for (gs_texrender_t *render : f->blur_levels)
 		gs_texrender_destroy(render);
 	gs_effect_destroy(f->effect);
@@ -572,7 +713,9 @@ void filter_destroy(void *data)
 
 void filter_tick(void *data, float)
 {
-	static_cast<Filter *>(data)->frame++;
+	Filter *f = static_cast<Filter *>(data);
+	f->frame++;
+	tick_sticker_source(f);
 }
 
 void filter_render(void *data, gs_effect_t *)
@@ -608,9 +751,10 @@ void filter_render(void *data, gs_effect_t *)
 
 	const uint64_t last_capture_ns = f->tracker.last_capture_ns();
 	const bool detection_stale = last_capture_ns == 0 || now_ns - last_capture_ns > kStaleDetectionNs;
-	const bool cover_all = f->fail_closed && detection_stale;
+	// The tracker keeps lost faces for the hold time, so `faces` empties only after it.
+	const bool cover_all = (f->fail_closed && detection_stale) || (f->cover_no_face && faces.empty());
 
-	const bool use_mask = cover_all || f->invert || (f->mask_type != MaskType::Icon && !faces.empty());
+	const bool use_mask = cover_all || f->invert || (!is_sticker(f->mask_type) && !faces.empty());
 
 	gs_texture_t *privacy = nullptr;
 	gs_texture_t *mask = nullptr;
@@ -620,13 +764,20 @@ void filter_render(void *data, gs_effect_t *)
 	}
 	gs_blend_state_pop();
 
+	Sticker sticker;
+	if (!cover_all && !faces.empty()) {
+		if (f->mask_type == MaskType::Icon)
+			sticker = {f->icon.texture, f->icon.cx, f->icon.cy, false};
+		else if (f->mask_type == MaskType::Source)
+			sticker = render_source_sticker(f);
+	}
+
 	if (privacy && mask)
 		draw_output(f, input, privacy, mask, f->invert && !cover_all, width, height);
 	else
 		draw_passthrough(input, width, height);
 
-	if (f->mask_type == MaskType::Icon && !cover_all)
-		draw_icons(f, faces, width, height);
+	draw_stickers(f, sticker, faces, width, height);
 }
 
 bool mask_type_modified(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
@@ -637,11 +788,30 @@ bool mask_type_modified(obs_properties_t *props, obs_property_t *, obs_data_t *s
 	obs_property_set_visible(obs_properties_get(props, "solid_color"), type == MaskType::Solid);
 	obs_property_set_visible(obs_properties_get(props, "icon_path"), type == MaskType::Icon);
 	obs_property_set_visible(obs_properties_get(props, "background_path"), type == MaskType::Background);
+	obs_property_set_visible(obs_properties_get(props, "sticker_source"), type == MaskType::Source);
+	obs_property_set_visible(obs_properties_get(props, "sticker_offset_x"), is_sticker(type));
+	obs_property_set_visible(obs_properties_get(props, "sticker_offset_y"), is_sticker(type));
+	obs_property_set_visible(obs_properties_get(props, "sticker_rotate"), is_sticker(type));
 	return true;
 }
 
-obs_properties_t *filter_properties(void *)
+struct SourceListContext {
+	obs_property_t *list;
+	obs_source_t *parent;
+};
+
+bool add_source_to_list(void *data, obs_source_t *source)
 {
+	SourceListContext *context = static_cast<SourceListContext *>(data);
+	if (source == context->parent || (obs_source_get_output_flags(source) & OBS_SOURCE_VIDEO) == 0)
+		return true;
+	obs_property_list_add_string(context->list, obs_source_get_name(source), obs_source_get_uuid(source));
+	return true;
+}
+
+obs_properties_t *filter_properties(void *data)
+{
+	Filter *f = static_cast<Filter *>(data);
 	obs_properties_t *props = obs_properties_create();
 
 	obs_property_t *type = obs_properties_add_list(props, "mask_type", obs_module_text("MaskType"),
@@ -653,6 +823,7 @@ obs_properties_t *filter_properties(void *)
 	obs_property_list_add_int(type, obs_module_text("MaskType.Icon"), static_cast<long long>(MaskType::Icon));
 	obs_property_list_add_int(type, obs_module_text("MaskType.Background"),
 				  static_cast<long long>(MaskType::Background));
+	obs_property_list_add_int(type, obs_module_text("MaskType.Source"), static_cast<long long>(MaskType::Source));
 	obs_property_set_modified_callback(type, mask_type_modified);
 
 	obs_property_int_set_suffix(obs_properties_add_int_slider(props, "strength", obs_module_text("Strength"), 20,
@@ -663,6 +834,24 @@ obs_properties_t *filter_properties(void *)
 				obs_module_text("ImageFilter"), nullptr);
 	obs_properties_add_path(props, "background_path", obs_module_text("BackgroundPath"), OBS_PATH_FILE,
 				obs_module_text("ImageFilter"), nullptr);
+	obs_property_t *sticker_source = obs_properties_add_list(props, "sticker_source", obs_module_text("StickerSource"),
+								 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(sticker_source, "", "");
+	SourceListContext context = {sticker_source, f ? obs_filter_get_parent(f->source) : nullptr};
+	obs_enum_sources(add_source_to_list, &context);
+	obs_enum_scenes(
+		[](void *param, obs_source_t *source) {
+			return obs_source_is_scene(source) ? add_source_to_list(param, source) : true;
+		},
+		&context);
+	obs_property_set_long_description(sticker_source, obs_module_text("StickerSource.Help"));
+	obs_property_int_set_suffix(obs_properties_add_int_slider(props, "sticker_offset_x",
+								  obs_module_text("StickerOffsetX"), -100, 100, 1),
+				    " %");
+	obs_property_int_set_suffix(obs_properties_add_int_slider(props, "sticker_offset_y",
+								  obs_module_text("StickerOffsetY"), -100, 100, 1),
+				    " %");
+	obs_properties_add_bool(props, "sticker_rotate", obs_module_text("StickerRotate"));
 	obs_property_int_set_suffix(obs_properties_add_int_slider(props, "mask_scale", obs_module_text("MaskScale"), 50,
 								  300, 5),
 				    " %");
@@ -683,6 +872,8 @@ obs_properties_t *filter_properties(void *)
 								  3000, 50),
 				    " ms");
 	obs_properties_add_bool(detection, "fail_closed", obs_module_text("FailClosed"));
+	obs_property_set_long_description(obs_properties_add_bool(detection, "cover_no_face", obs_module_text("CoverNoFace")),
+					  obs_module_text("CoverNoFace.Help"));
 	obs_properties_add_group(props, "detection", obs_module_text("Detection"), OBS_GROUP_NORMAL, detection);
 
 	return props;
@@ -695,11 +886,15 @@ void filter_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "solid_color", 0xFF000000);
 	obs_data_set_default_int(settings, "mask_scale", 100);
 	obs_data_set_default_bool(settings, "invert", false);
+	obs_data_set_default_int(settings, "sticker_offset_x", 0);
+	obs_data_set_default_int(settings, "sticker_offset_y", 0);
+	obs_data_set_default_bool(settings, "sticker_rotate", true);
 	obs_data_set_default_string(settings, "model", kModelFull);
 	obs_data_set_default_int(settings, "confidence", 50);
 	obs_data_set_default_int(settings, "detection_interval", 0);
 	obs_data_set_default_int(settings, "hold_ms", 500);
 	obs_data_set_default_bool(settings, "fail_closed", true);
+	obs_data_set_default_bool(settings, "cover_no_face", false);
 }
 
 obs_source_info make_filter_info()

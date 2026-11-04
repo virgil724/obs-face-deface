@@ -26,7 +26,7 @@ from PIL import Image, ImageDraw, ImageFilter
 
 PORT = 4466
 FILTER_KIND = "face_deface_filter"
-BLUR, PIXELATE, SOLID, ICON, BACKGROUND = range(5)
+BLUR, PIXELATE, SOLID, ICON, BACKGROUND, SOURCE = range(6)
 
 
 class Obs:
@@ -394,6 +394,13 @@ def test_no_face(obs, checks, work):
     everywhere = np.ones(original.shape[:2], dtype=bool)
     checks.check("no face leaves the image identical", difference(after, original, everywhere) < 0.5,
                  f"mean diff {difference(after, original, everywhere):.2f}")
+
+    covered = apply_filter_and_capture(obs, "noface", {"mask_type": SOLID, "solid_color": 0xFF0000FF,
+                                                       "cover_no_face": True})
+    mean_color = covered[everywhere].mean(axis=0)
+    checks.check("cover-when-no-face masks the whole frame",
+                 mean_color[0] > 245 and mean_color[1] < 10 and mean_color[2] < 10,
+                 f"mean RGB {mean_color.round(1).tolist()}")
     obs.call("RemoveSourceFilter", sourceName="noface", filterName="mask")
 
 
@@ -452,6 +459,49 @@ def test_rotation(obs, checks, work, face_path, face_box):
     checks.check("icon follows a tilted face", difference(image, original, circle_mask(h, w, cx, cy, size * 0.3)) > 8,
                  f"mean diff {difference(image, original, circle_mask(h, w, cx, cy, size * 0.3)):.1f}")
     obs.call("RemoveSourceFilter", sourceName="tilted", filterName="mask")
+
+
+def test_source_sticker(obs, checks, work, face_path, face_box):
+    png = work / "scene.png"
+    cx, cy, size = build_scene_image(face_path, face_box, png)
+    obs.call("CreateScene", sceneName="sticker_assets")
+    sticker = obs.call("CreateInput", sceneName="sticker_assets", inputName="sticker", inputKind="color_source_v3",
+                       inputSettings={"color": 0xFF00FF00, "width": 400, "height": 400})
+    obs.call("CreateScene", sceneName="sourced")
+    obs.call("SetCurrentProgramScene", sceneName="sourced")
+    obs.call("CreateInput", sceneName="sourced", inputName="sourced_photo", inputKind="image_source",
+             inputSettings={"file": str(png)})
+    time.sleep(0.5)
+    original = obs.screenshot("sourced_photo", 1920, 1080)
+    h, w = original.shape[:2]
+    inner = circle_mask(h, w, cx, cy, size * 0.3)
+    far = ~circle_mask(h, w, cx, cy, size * 1.5)
+
+    obs.call("CreateSourceFilter", sourceName="sourced_photo", filterName="mask", filterKind=FILTER_KIND,
+             filterSettings={"mask_type": SOURCE, "sticker_source": sticker["inputUuid"], "cover_no_face": True})
+    time.sleep(2.0)
+    image = obs.screenshot("sourced_photo", 1920, 1080)
+    Image.fromarray(image.astype(np.uint8)).save(work / "out_source.png")
+    mean_color = image[inner].mean(axis=0)
+    checks.check("source sticker covers the face (green)",
+                 mean_color[1] > 245 and mean_color[0] < 10 and mean_color[2] < 10,
+                 f"mean RGB {mean_color.round(1).tolist()}")
+    checks.check("source sticker leaves the rest untouched", difference(image, original, far) < 0.5,
+                 f"mean diff {difference(image, original, far):.2f}")
+
+    shifted = apply_filter_and_capture(
+        obs, "sourced_photo",
+        {"mask_type": SOURCE, "sticker_source": sticker["inputUuid"], "sticker_offset_x": 100}, settle=1.0)
+    checks.check("sticker offset moves the source off the face", difference(shifted, original, inner) < 1.0,
+                 f"mean diff {difference(shifted, original, inner):.2f}")
+
+    obs.call("RemoveInput", inputName="sticker")
+    time.sleep(1.0)
+    removed = obs.screenshot("sourced_photo", 1920, 1080)
+    everywhere = np.ones((h, w), dtype=bool)
+    checks.check("deleting the source stops drawing it", difference(removed, original, everywhere) < 0.5,
+                 f"mean diff {difference(removed, original, everywhere):.2f}")
+    obs.call("RemoveInput", inputName="sourced_photo")
 
 
 def face_leak(image):
@@ -519,6 +569,7 @@ def main():
         test_no_face(obs, checks, args.work)
         test_fail_closed(obs, checks, args.work, args.stage)
         test_rotation(obs, checks, args.work, args.face, face_box)
+        test_source_sticker(obs, checks, args.work, args.face, face_box)
         test_motion(obs, checks, args.work, args.face, face_box, 300, 0.02)
         test_motion(obs, checks, args.work, args.face, face_box, 900, 0.10)
         test_cpu_cost(obs, args.work, args.face, face_box)

@@ -4,9 +4,10 @@ releases/
 .vs/
 .vscode/
 
-# Fetched by scripts/setup-deps.ps1 and scripts/setup-ort-directml.ps1
+# Fetched by scripts/setup-deps.ps1, scripts/setup-ort-directml.ps1, and relay/deploy/setup-linux-lxc.sh
 external/mediapipe/
 external/onnxruntime-dml/
+external/onnxruntime-linux-gpu/
 data/models/
 
 # Built separately for libobs

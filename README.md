@@ -88,6 +88,13 @@ pwsh scripts/install-plugin.ps1
 - 目前僅處理 SDR 色彩，HDR 來源會被轉換為 sRGB。
 - 偵測在 CPU 上執行。
 
+## 獨立 MediaMTX 隱私中繼站（`deface-relay` — Linux RTX 2070 LXC / Windows）
+
+除了 OBS 外掛之外，v0.6.0 起新增跨平台獨立 CLI 隱私中繼引擎 `deface-relay`，可部署於 Proxmox Linux LXC（NVIDIA RTX 2070 CUDA + NVDEC/NVENC）或 Windows，透過 MediaMTX 接收戶外手機 SRT/RTMP 串流（`/irl-raw`），以 SCRFD + 向量滑行追蹤 + 預覽延遲環即時打碼並維持 bit-exact 音訊同步，再輸出乾淨串流（`/irl-clean`）給家中 OBS 拉取，並提供手機瀏覽器遠端控制與一鍵緊急全黑（Panic Blackout）。
+
+- 完整 Proxmox RTX 2070 LXC / Docker / MediaMTX / Tailscale 部署教學見 [`relay/deploy/README.md`](relay/deploy/README.md)。
+- 建置時於 Windows 加上 `-DBUILD_RELAY=ON` 可同時編譯 `obs-face-deface.dll` 與 `deface-relay.exe`；於 Linux 則以 `-DBUILD_PLUGIN=OFF -DBUILD_RELAY=ON` 建置。
+
 ## 測試
 
 ```powershell

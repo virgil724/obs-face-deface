@@ -174,7 +174,7 @@ docker run --rm --gpus all --network host deface-relay:0.6.0 \
        -d '{"enabled":true}' \
        http://100.64.10.20:8090/api/panic
 
-     # 查詢即時狀態（確認 active_provider 為 CUDA）
+     # 查詢即時狀態（確認 "provider" 為 CUDA）
      curl -H "Authorization: Bearer <TOKEN>" http://100.64.10.20:8090/api/status
      ```
 

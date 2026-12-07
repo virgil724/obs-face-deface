@@ -575,10 +575,15 @@ setInterval(poll, 1000);
 
 bool send_all(NativeSocket s, const std::string &data)
 {
+#ifdef MSG_NOSIGNAL
+	constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+	constexpr int kSendFlags = 0;
+#endif
 	size_t sent = 0;
 	while (sent < data.size()) {
 		const int chunk = static_cast<int>(std::min<size_t>(data.size() - sent, 65536u));
-		const auto rc = ::send(s, data.data() + sent, chunk, 0);
+		const auto rc = ::send(s, data.data() + sent, chunk, kSendFlags);
 		if (rc <= 0)
 			return false;
 		sent += static_cast<size_t>(rc);
@@ -691,12 +696,12 @@ bool HttpControlServer::start(std::string &error)
 void HttpControlServer::stop()
 {
 	stopping_.store(true, std::memory_order_release);
+	if (thread_.joinable())
+		thread_.join();
 	if (sock_ && sock_->listen_fd != kInvalidSocket) {
 		close_native_socket(sock_->listen_fd);
 		sock_->listen_fd = kInvalidSocket;
 	}
-	if (thread_.joinable())
-		thread_.join();
 	running_.store(false, std::memory_order_release);
 	bound_port_.store(0, std::memory_order_release);
 }

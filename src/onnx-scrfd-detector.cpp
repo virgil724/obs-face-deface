@@ -1,5 +1,6 @@
 #include "onnx-scrfd-detector.hpp"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -9,6 +10,18 @@
 #include <dml_provider_factory.h>
 #include <onnxruntime_c_api.h>
 #pragma warning(pop)
+#else
+#include <dlfcn.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#endif
+#include <onnxruntime_c_api.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+#endif
 
 #include <algorithm>
 #include <array>
@@ -35,6 +48,7 @@ constexpr size_t kKpMouthCenter = 3;
 constexpr size_t kKpMouthRight = 4;
 constexpr size_t kKpMouthLeft = 5;
 
+#ifdef _WIN32
 std::wstring to_wide(const std::string &utf8)
 {
 	if (utf8.empty())
@@ -80,6 +94,16 @@ std::wstring current_module_dir()
 	}
 	return std::filesystem::path(path).parent_path().wstring();
 }
+#else
+std::filesystem::path current_exe_dir()
+{
+	std::error_code ec;
+	const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+	if (!ec && exe.has_parent_path())
+		return exe.parent_path();
+	return {};
+}
+#endif
 
 int round_up_32(int v)
 {
@@ -418,8 +442,9 @@ void sanitize_dynamic_scrfd_onnx_outputs(std::vector<uint8_t> &model_bytes)
 	model_bytes = std::move(rebuilt);
 }
 
-// Loads onnxruntime.dll dynamically via LoadLibraryExW + OrtGetApiBase (zero .lib dependency).
-// Kept loaded for the lifetime of the process so OrtEnv remains safely alive.
+// Loads onnxruntime.dll (Windows) or libonnxruntime.so (Linux) dynamically via
+// OrtGetApiBase (zero static ORT link dependency). Kept loaded for the lifetime
+// of the process so OrtEnv remains safely alive.
 const OrtRuntime *load_ort_runtime(const std::string &dll_path, std::string &error)
 {
 	static std::mutex mutex;
@@ -428,6 +453,7 @@ const OrtRuntime *load_ort_runtime(const std::string &dll_path, std::string &err
 
 	std::lock_guard lock(mutex);
 
+#ifdef _WIN32
 	std::filesystem::path explicit_abs;
 	if (!dll_path.empty()) {
 		std::error_code ec;
@@ -478,6 +504,75 @@ const OrtRuntime *load_ort_runtime(const std::string &dll_path, std::string &err
 		error = "onnxruntime.dll has no export OrtGetApiBase";
 		return nullptr;
 	}
+#else
+	std::filesystem::path explicit_abs;
+	if (!dll_path.empty()) {
+		std::error_code ec;
+		explicit_abs = std::filesystem::absolute(std::filesystem::path(dll_path), ec);
+		if (ec || !std::filesystem::exists(explicit_abs, ec)) {
+			error = "libonnxruntime.so not found at " + dll_path;
+			return nullptr;
+		}
+	}
+
+	if (loaded)
+		return &runtime;
+
+	// Never dlclose() the handle once loaded: ONNX Runtime keeps process-wide static
+	// state (and OrtEnv) that is not safe to unload.
+	void *module = nullptr;
+	std::string last_dlerr;
+	if (!explicit_abs.empty()) {
+		const std::string so_path = explicit_abs.string();
+		module = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+		if (!module) {
+			const char *dl_err = dlerror();
+			error = "cannot load " + so_path + (dl_err ? (std::string(" (") + dl_err + ")") : "");
+			return nullptr;
+		}
+	} else {
+		std::vector<std::string> candidates;
+		const std::filesystem::path exe_dir = current_exe_dir();
+		if (!exe_dir.empty()) {
+			const std::array<std::filesystem::path, 4> local_paths = {
+				exe_dir / "libonnxruntime.so",
+				exe_dir / "libonnxruntime.so.1",
+				exe_dir / "lib" / "libonnxruntime.so",
+				exe_dir / "lib" / "libonnxruntime.so.1",
+			};
+			for (const std::filesystem::path &cand : local_paths) {
+				std::error_code ec;
+				if (std::filesystem::exists(cand, ec))
+					candidates.push_back(cand.string());
+			}
+		}
+		candidates.emplace_back("libonnxruntime.so");
+		candidates.emplace_back("libonnxruntime.so.1");
+
+		for (const std::string &so_path : candidates) {
+			module = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+			if (module)
+				break;
+			const char *dl_err = dlerror();
+			if (dl_err)
+				last_dlerr = dl_err;
+		}
+		if (!module) {
+			error = "cannot load libonnxruntime.so" +
+				(last_dlerr.empty() ? std::string() : (" (" + last_dlerr + ")"));
+			return nullptr;
+		}
+	}
+
+	dlerror();
+	auto get_api_base = reinterpret_cast<OrtGetApiBaseFn>(dlsym(module, "OrtGetApiBase"));
+	if (!get_api_base) {
+		const char *dl_err = dlerror();
+		error = "libonnxruntime.so has no symbol OrtGetApiBase" +
+			(dl_err ? (std::string(" (") + dl_err + ")") : "");
+		return nullptr;
+	}
+#endif
 
 	const OrtApiBase *base = get_api_base();
 	if (!base || !base->GetApi) {
@@ -497,7 +592,7 @@ const OrtRuntime *load_ort_runtime(const std::string &dll_path, std::string &err
 	}
 	if (!api) {
 		const char *ver_str = base->GetVersionString ? base->GetVersionString() : "unknown";
-		error = std::string("onnxruntime.dll version ") + ver_str + " does not support ORT C API 17.." +
+		error = std::string("ONNX Runtime version ") + ver_str + " does not support ORT C API 17.." +
 			std::to_string(ORT_API_VERSION);
 		return nullptr;
 	}
@@ -854,7 +949,7 @@ struct OnnxScrfdDetector::Impl {
 
 	std::vector<float> input_buffer;
 
-	bool create_session(bool try_dml, OrtSession **out_session, std::string &out_err) const
+	bool create_session(bool try_gpu, OrtSession **out_session, std::string &out_err) const
 	{
 		const OrtApi *api = rt->api;
 		OrtSessionOptions *so = nullptr;
@@ -881,7 +976,8 @@ struct OnnxScrfdDetector::Impl {
 			return false;
 		}
 
-		if (try_dml) {
+		if (try_gpu) {
+#ifdef _WIN32
 			// DirectML EP requires sequential execution and disabled memory pattern.
 			if (OrtStatus *mem_st = api->DisableMemPattern(so)) {
 				out_err = "DisableMemPattern failed: " + consume_status(api, mem_st);
@@ -902,6 +998,65 @@ struct OnnxScrfdDetector::Impl {
 					  consume_status(api, append_st);
 				return false;
 			}
+#else
+			// Linux CUDA Execution Provider: prefer V2 options API, fall back to V1 struct API.
+			bool cuda_appended = false;
+			std::string v2_err;
+			if (api->CreateCUDAProviderOptions && api->UpdateCUDAProviderOptions &&
+			    api->SessionOptionsAppendExecutionProvider_CUDA_V2 && api->ReleaseCUDAProviderOptions) {
+				OrtCUDAProviderOptionsV2 *cuda_opts = nullptr;
+				if (OrtStatus *cr_st = api->CreateCUDAProviderOptions(&cuda_opts)) {
+					v2_err = "CreateCUDAProviderOptions failed: " + consume_status(api, cr_st);
+				} else {
+					struct CudaOptsGuard {
+						const OrtApi *api;
+						OrtCUDAProviderOptionsV2 *opts;
+						~CudaOptsGuard()
+						{
+							if (opts)
+								api->ReleaseCUDAProviderOptions(opts);
+						}
+					} cuda_guard{api, cuda_opts};
+
+					const std::string dev_str = std::to_string(device_id);
+					const char *keys[] = {"device_id"};
+					const char *vals[] = {dev_str.c_str()};
+					if (OrtStatus *up_st =
+						    api->UpdateCUDAProviderOptions(cuda_opts, keys, vals, 1)) {
+						v2_err = "UpdateCUDAProviderOptions failed: " +
+							 consume_status(api, up_st);
+					} else if (OrtStatus *ap_st =
+							   api->SessionOptionsAppendExecutionProvider_CUDA_V2(
+								   so, cuda_opts)) {
+						v2_err = "SessionOptionsAppendExecutionProvider_CUDA_V2 failed: " +
+							 consume_status(api, ap_st);
+					} else {
+						cuda_appended = true;
+					}
+				}
+			} else {
+				v2_err = "CUDA V2 provider API is unavailable";
+			}
+
+			if (!cuda_appended) {
+				if (api->SessionOptionsAppendExecutionProvider_CUDA) {
+					OrtCUDAProviderOptions legacy_opts{};
+					legacy_opts.device_id = device_id;
+					if (OrtStatus *ap_st = api->SessionOptionsAppendExecutionProvider_CUDA(
+						    so, &legacy_opts)) {
+						out_err = v2_err +
+							  "; SessionOptionsAppendExecutionProvider_CUDA failed: " +
+							  consume_status(api, ap_st);
+						return false;
+					}
+					cuda_appended = true;
+				} else {
+					out_err = v2_err +
+						  "; SessionOptionsAppendExecutionProvider_CUDA is unavailable";
+					return false;
+				}
+			}
+#endif
 		} else if (cpu_threads > 0) {
 			if (OrtStatus *th_st = api->SetIntraOpNumThreads(so, cpu_threads))
 				consume_status(api, th_st);
@@ -946,8 +1101,12 @@ std::unique_ptr<OnnxScrfdDetector> OnnxScrfdDetector::create(const std::string &
 
 	const OrtApi *api = rt->api;
 
+#ifdef _WIN32
 	// Load model into memory via wide path so non-ASCII Windows paths work reliably.
 	std::ifstream file(std::filesystem::path(to_wide(model_path)), std::ios::binary);
+#else
+	std::ifstream file(std::filesystem::path(model_path), std::ios::binary);
+#endif
 	if (!file) {
 		error = "cannot read ONNX model " + model_path;
 		return nullptr;
@@ -968,16 +1127,22 @@ std::unique_ptr<OnnxScrfdDetector> OnnxScrfdDetector::create(const std::string &
 	impl->score_threshold = options.score_threshold;
 	impl->iou_threshold = options.iou_threshold;
 
+#ifdef _WIN32
+	constexpr const char *kGpuProviderName = "DirectML";
+#else
+	constexpr const char *kGpuProviderName = "CUDA";
+#endif
+
 	if (options.use_gpu) {
-		std::string dml_err;
-		if (impl->create_session(true, &impl->session, dml_err)) {
-			impl->active_provider = "DirectML";
+		std::string gpu_err;
+		if (impl->create_session(true, &impl->session, gpu_err)) {
+			impl->active_provider = kGpuProviderName;
 		} else {
-			impl->fallback_reason = dml_err;
+			impl->fallback_reason = gpu_err;
 			std::string cpu_err;
 			if (!impl->create_session(false, &impl->session, cpu_err)) {
-				error = "DirectML init failed (" + dml_err + "); CPU fallback also failed (" + cpu_err +
-					")";
+				error = std::string(kGpuProviderName) + " init failed (" + gpu_err +
+					"); CPU fallback also failed (" + cpu_err + ")";
 				return nullptr;
 			}
 			impl->active_provider = "CPU";

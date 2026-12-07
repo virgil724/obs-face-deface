@@ -8,66 +8,21 @@
 
 #pragma once
 
+#include "face-types.hpp"
+
+#ifdef _WIN32
+
 #include "hand-pose-guard.hpp"
 #include "privacy-segmenter.hpp"
 
-#include <array>
 #include <atomic>
 #include <condition_variable>
-#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
-#include <vector>
-
-struct FaceKeypoint {
-	float x = 0.0f;
-	float y = 0.0f;
-};
-
-// BlazeFace 6 keypoints: right eye, left eye, nose tip, mouth center, right ear, left ear.
-constexpr size_t kBlazeFaceKeypointCount = 6;
-
-struct FaceDetection {
-	// Normalized to the image, origin top-left.
-	float cx = 0.0f;
-	float cy = 0.0f;
-	float width = 0.0f;
-	float height = 0.0f;
-	float score = 0.0f;
-	// Roll in radians, in pixel space, from the eye keypoints. Positive is
-	// clockwise on screen.
-	float angle = 0.0f;
-	// Estimated yaw / side-profile risk in [0, 1], derived from keypoint asymmetry.
-	float profile_risk = 0.0f;
-	std::array<FaceKeypoint, kBlazeFaceKeypointCount> keypoints{};
-	bool has_keypoints = false;
-};
-
-// Estimates side-profile risk in [0, 1] from BlazeFace keypoint horizontal asymmetry
-// along the inter-eye axis (roll-invariant).
-float compute_profile_risk(const std::array<FaceKeypoint, kBlazeFaceKeypointCount> &keypoints,
-			   uint32_t keypoint_count = static_cast<uint32_t>(kBlazeFaceKeypointCount),
-			   float frame_width = 1.0f, float frame_height = 1.0f);
-
-enum class ScenarioMode : int {
-	FaceMask = 0,
-	HandcamGuard = 1,
-	HeadSegmentation = 2,
-	PersonSilhouette = 3,
-	OutdoorIrl = 4,
-};
-
-enum class RasterMaskKind : uint8_t {
-	None = 0,
-	// 255 = obscure/mask, 0 = keep visible (HeadSegmentation / PersonSilhouette).
-	ObscureMask = 1,
-	// 255 = keep visible (hands / workspace ROI), 0 = obscure (HandcamGuard).
-	KeepMask = 2,
-};
 
 struct ScenarioWorkerConfig {
 	ScenarioMode mode = ScenarioMode::FaceMask;
@@ -97,24 +52,6 @@ struct ScenarioWorkerConfig {
 	std::string scrfd_model_path;
 	int scrfd_long_side = 960;
 	bool scrfd_use_directml = true;
-};
-
-struct DetectionBatch {
-	uint64_t capture_ns = 0;
-	uint64_t generation = 0;
-	uint64_t frame_id = 0;
-	float inference_ms = 0.0f;
-	std::vector<FaceDetection> faces;
-
-	// P2 multi-scenario telemetry & raster mask output.
-	ScenarioMode scenario = ScenarioMode::FaceMask;
-	bool model_ready = true;
-	bool pose_fallback_used = false;
-	bool intrusion_detected = false;
-	RasterMaskKind mask_kind = RasterMaskKind::None;
-	int mask_width = 0;
-	int mask_height = 0;
-	std::vector<uint8_t> raster_mask;
 };
 
 class MediaPipeFaceDetector {
@@ -223,3 +160,5 @@ private:
 	std::atomic<uint64_t> detect_count_{0};
 	std::atomic<uint64_t> detect_total_ns_{0};
 };
+
+#endif // _WIN32

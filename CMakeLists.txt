@@ -6,76 +6,151 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+if(WIN32)
+  set(_default_build_plugin ON)
+else()
+  set(_default_build_plugin OFF)
+endif()
+
+option(BUILD_PLUGIN "Build the OBS plugin (Windows 64-bit)" ${_default_build_plugin})
+option(BUILD_RELAY "Build standalone MediaMTX deface-relay" OFF)
+
+if(WIN32 AND NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Only 64-bit Windows is supported")
 endif()
 
-add_compile_options(/utf-8 /W4 /permissive-)
-add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+if(BUILD_PLUGIN AND NOT WIN32)
+  message(FATAL_ERROR "OBS plugin build is only supported on 64-bit Windows (pass -DBUILD_PLUGIN=OFF on Linux)")
+endif()
 
-# OBS-free detection and tracking, shared by the plugin and the tests.
-add_library(face-core STATIC
-  src/face-detector.cpp
+if(MSVC)
+  add_compile_options(/utf-8 /W4 /permissive-)
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+else()
+  add_compile_options(-Wall -Wextra)
+endif()
+
+# ---- Locate ONNX Runtime C API headers ----
+set(ORT_INCLUDE_DIR "" CACHE PATH "Directory containing onnxruntime_c_api.h")
+if(WIN32)
+  set(ORT_DML_DIR "${CMAKE_SOURCE_DIR}/external/onnxruntime-dml")
+  set(ORT_DML_INCLUDE_DIR "${ORT_DML_DIR}/include")
+  if(NOT EXISTS "${ORT_DML_INCLUDE_DIR}/onnxruntime_c_api.h" OR NOT EXISTS "${ORT_DML_INCLUDE_DIR}/dml_provider_factory.h")
+    message(FATAL_ERROR "Run scripts/setup-deps.ps1 first: ONNX Runtime DirectML headers missing in ${ORT_DML_INCLUDE_DIR}")
+  endif()
+  set(_ort_include_dir "${ORT_DML_INCLUDE_DIR}")
+  set(ORT_DML_DLL "${ORT_DML_DIR}/onnxruntime.dll")
+  set(DIRECTML_DLL "${ORT_DML_DIR}/DirectML.dll")
+else()
+  set(_ort_include_dir "")
+  if(ORT_INCLUDE_DIR AND EXISTS "${ORT_INCLUDE_DIR}/onnxruntime_c_api.h")
+    set(_ort_include_dir "${ORT_INCLUDE_DIR}")
+  else()
+    file(GLOB _ort_linux_nested_includes "${CMAKE_SOURCE_DIR}/external/onnxruntime-linux-gpu/*/include")
+    set(_ort_candidates
+      "${CMAKE_SOURCE_DIR}/external/onnxruntime-linux-gpu/include"
+      ${_ort_linux_nested_includes}
+      "${CMAKE_SOURCE_DIR}/external/onnxruntime-linux/include"
+      "${CMAKE_SOURCE_DIR}/external/onnxruntime-dml/include"
+    )
+    foreach(_cand IN LISTS _ort_candidates)
+      if(EXISTS "${_cand}/onnxruntime_c_api.h")
+        set(_ort_include_dir "${_cand}")
+        break()
+      endif()
+    endforeach()
+    if(NOT _ort_include_dir)
+      find_path(_ort_sys_include
+        NAMES onnxruntime_c_api.h
+        PATH_SUFFIXES onnxruntime onnxruntime/core/session
+      )
+      if(_ort_sys_include)
+        set(_ort_include_dir "${_ort_sys_include}")
+      endif()
+    endif()
+  endif()
+  if(NOT _ort_include_dir)
+    message(FATAL_ERROR "ONNX Runtime header onnxruntime_c_api.h not found. Run relay/deploy/setup-linux-lxc.sh or pass -DORT_INCLUDE_DIR=<path>.")
+  endif()
+endif()
+
+# ---- Portable core (Windows + Linux, OBS-free, MediaPipe-free) ----
+add_library(face-core-portable STATIC
+  src/face-types.cpp
   src/face-tracker.cpp
+  src/lookahead-ring.cpp
   src/motion-tripwire.cpp
   src/static-zones.cpp
-  src/lookahead-ring.cpp
-  src/privacy-segmenter.cpp
-  src/hand-pose-guard.cpp
   src/onnx-scrfd-detector.cpp
 )
-target_include_directories(face-core PUBLIC src)
-
-set(ORT_DML_DIR "${CMAKE_SOURCE_DIR}/external/onnxruntime-dml")
-set(ORT_DML_INCLUDE_DIR "${ORT_DML_DIR}/include")
-if(NOT EXISTS "${ORT_DML_INCLUDE_DIR}/onnxruntime_c_api.h" OR NOT EXISTS "${ORT_DML_INCLUDE_DIR}/dml_provider_factory.h")
-  message(FATAL_ERROR "Run scripts/setup-deps.ps1 first: ONNX Runtime DirectML headers missing in ${ORT_DML_INCLUDE_DIR}")
+target_include_directories(face-core-portable PUBLIC src)
+target_include_directories(face-core-portable SYSTEM PRIVATE "${_ort_include_dir}")
+if(UNIX)
+  find_package(Threads REQUIRED)
+  target_link_libraries(face-core-portable PUBLIC Threads::Threads PRIVATE ${CMAKE_DL_LIBS})
 endif()
-target_include_directories(face-core SYSTEM PRIVATE "${ORT_DML_INCLUDE_DIR}")
-set(ORT_DML_DLL "${ORT_DML_DIR}/onnxruntime.dll")
-set(DIRECTML_DLL "${ORT_DML_DIR}/DirectML.dll")
 
-set(MEDIAPIPE_DLL "${CMAKE_SOURCE_DIR}/external/mediapipe/libmediapipe.dll")
-if(NOT EXISTS "${MEDIAPIPE_DLL}")
-  message(FATAL_ERROR "Run scripts/setup-deps.ps1 first: ${MEDIAPIPE_DLL} is missing")
+# ---- Full Windows face-core (portable core + MediaPipe Tasks/BlazeFace) ----
+if(WIN32)
+  set(MEDIAPIPE_DLL "${CMAKE_SOURCE_DIR}/external/mediapipe/libmediapipe.dll")
+  if(NOT EXISTS "${MEDIAPIPE_DLL}")
+    message(FATAL_ERROR "Run scripts/setup-deps.ps1 first: ${MEDIAPIPE_DLL} is missing")
+  endif()
+
+  add_library(face-core STATIC
+    src/face-detector.cpp
+    src/privacy-segmenter.cpp
+    src/hand-pose-guard.cpp
+  )
+  target_link_libraries(face-core PUBLIC face-core-portable)
 endif()
 
 # ---- Tests ----
 include(CTest)
 if(BUILD_TESTING)
   add_executable(test_tracker tests/test_tracker.cpp)
-  target_link_libraries(test_tracker PRIVATE face-core)
+  target_link_libraries(test_tracker PRIVATE face-core-portable)
   add_test(NAME tracker COMMAND test_tracker)
 
   add_executable(test_privacy_core tests/test_privacy_core.cpp)
-  target_link_libraries(test_privacy_core PRIVATE face-core)
+  target_link_libraries(test_privacy_core PRIVATE face-core-portable)
   add_test(NAME privacy_core COMMAND test_privacy_core)
 
-  add_executable(detector_smoke tests/detector_smoke.cpp)
-  target_link_libraries(detector_smoke PRIVATE face-core)
+  if(WIN32)
+    add_executable(detector_smoke tests/detector_smoke.cpp)
+    target_link_libraries(detector_smoke PRIVATE face-core)
 
-  add_executable(tasks_smoke tests/tasks_smoke.cpp)
-  target_link_libraries(tasks_smoke PRIVATE face-core)
-  add_test(NAME tasks_unit COMMAND tasks_smoke --unit-only)
-  if(EXISTS "${CMAKE_SOURCE_DIR}/data/models/selfie_multiclass_256x256.tflite"
-     AND EXISTS "${CMAKE_SOURCE_DIR}/data/models/selfie_segmenter_landscape.tflite"
-     AND EXISTS "${CMAKE_SOURCE_DIR}/data/models/hand_landmarker.task"
-     AND EXISTS "${CMAKE_SOURCE_DIR}/data/models/pose_landmarker_lite.task")
-    add_test(NAME tasks_live_smoke COMMAND tasks_smoke "${MEDIAPIPE_DLL}" "${CMAKE_SOURCE_DIR}/data/models")
-  endif()
+    add_executable(tasks_smoke tests/tasks_smoke.cpp)
+    target_link_libraries(tasks_smoke PRIVATE face-core)
+    add_test(NAME tasks_unit COMMAND tasks_smoke --unit-only)
+    if(EXISTS "${CMAKE_SOURCE_DIR}/data/models/selfie_multiclass_256x256.tflite"
+       AND EXISTS "${CMAKE_SOURCE_DIR}/data/models/selfie_segmenter_landscape.tflite"
+       AND EXISTS "${CMAKE_SOURCE_DIR}/data/models/hand_landmarker.task"
+       AND EXISTS "${CMAKE_SOURCE_DIR}/data/models/pose_landmarker_lite.task")
+      add_test(NAME tasks_live_smoke COMMAND tasks_smoke "${MEDIAPIPE_DLL}" "${CMAKE_SOURCE_DIR}/data/models")
+    endif()
 
-  add_executable(scrfd_smoke tests/scrfd_smoke.cpp)
-  target_link_libraries(scrfd_smoke PRIVATE face-core windowscodecs ole32)
-  add_test(NAME scrfd_unit COMMAND scrfd_smoke --unit-only)
-  if(EXISTS "${ORT_DML_DLL}"
-     AND EXISTS "${CMAKE_SOURCE_DIR}/data/models/scrfd_2.5g.onnx"
-     AND EXISTS "${CMAKE_SOURCE_DIR}/data/models/scrfd_10g.onnx")
-    add_test(NAME scrfd_live_smoke COMMAND scrfd_smoke "${ORT_DML_DLL}" "${CMAKE_SOURCE_DIR}/data/models")
+    add_executable(scrfd_smoke tests/scrfd_smoke.cpp)
+    target_link_libraries(scrfd_smoke PRIVATE face-core windowscodecs ole32)
+    add_test(NAME scrfd_unit COMMAND scrfd_smoke --unit-only)
+    if(EXISTS "${ORT_DML_DLL}"
+       AND EXISTS "${CMAKE_SOURCE_DIR}/data/models/scrfd_2.5g.onnx"
+       AND EXISTS "${CMAKE_SOURCE_DIR}/data/models/scrfd_10g.onnx")
+      add_test(NAME scrfd_live_smoke COMMAND scrfd_smoke "${ORT_DML_DLL}" "${CMAKE_SOURCE_DIR}/data/models")
+    endif()
   endif()
 endif()
 
-# ---- Plugin ----
-option(BUILD_PLUGIN "Build the OBS plugin" ON)
+# ---- Standalone MediaMTX Relay ----
+if(BUILD_RELAY)
+  if(EXISTS "${CMAKE_SOURCE_DIR}/relay/CMakeLists.txt")
+    add_subdirectory(relay)
+  else()
+    message(WARNING "BUILD_RELAY=ON requested, but ${CMAKE_SOURCE_DIR}/relay/CMakeLists.txt does not exist")
+  endif()
+endif()
+
+# ---- OBS Plugin (Windows) ----
 if(NOT BUILD_PLUGIN)
   return()
 endif()

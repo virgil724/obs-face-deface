@@ -1,16 +1,18 @@
 /*
- * ONNX Runtime DirectML (GPU) + InsightFace SCRFD multi-face detector,
- * independent of OBS and with zero .lib link dependency.
+ * Cross-platform ONNX Runtime (DirectML on Windows, CUDA on Linux, CPU fallback)
+ * + InsightFace SCRFD multi-face detector, independent of OBS and with zero
+ * static ORT .lib/.so link dependency.
  *
- * Loads onnxruntime.dll dynamically at runtime via LoadLibraryExW + OrtGetApiBase,
- * appends the DirectML Execution Provider (falling back cleanly to CPU EP when
- * DirectML is unavailable or disabled), and decodes InsightFace SCRFD-BNKPS
+ * Loads onnxruntime.dll (Windows via LoadLibraryExW) or libonnxruntime.so (Linux
+ * via dlopen) dynamically at runtime via OrtGetApiBase, appends the platform GPU
+ * Execution Provider (DirectML on Windows, CUDA on Linux, falling back cleanly
+ * to CPU EP when unavailable or disabled), and decodes InsightFace SCRFD-BNKPS
  * 9-output (or 6-output) tensors into FaceDetection records.
  */
 
 #pragma once
 
-#include "face-detector.hpp"
+#include "face-types.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -19,11 +21,12 @@
 #include <vector>
 
 struct ScrfdDetectorOptions {
-	// Prefer DirectML GPU Execution Provider; falls back gracefully to CPU EP if
-	// DirectML initialization fails.
+	// Prefer GPU Execution Provider (DirectML on Windows, CUDA on Linux); falls
+	// back gracefully to CPU EP if GPU initialization fails.
 	bool use_gpu = true;
 
-	// DXGI adapter index passed to DirectML EP (0 = default/primary GPU).
+	// GPU device index (DXGI adapter index on Windows DirectML; CUDA device ID on Linux;
+	// 0 = default/primary GPU).
 	int device_id = 0;
 
 	// Target long side for dynamic-input SCRFD models (typical: 640, 960, 1280).
@@ -84,7 +87,8 @@ bool decode_scrfd_outputs(const std::vector<ScrfdTensorView> &outputs, const Scr
 class OnnxScrfdDetector {
 public:
 	// Returns nullptr and fills `error` on failure. All paths are UTF-8.
-	// If `dll_path` is empty, searches for onnxruntime.dll next to the current DLL/EXE.
+	// If `dll_path` is empty, searches for onnxruntime.dll next to the current DLL/EXE
+	// on Windows, or libonnxruntime.so next to the executable / standard loader paths on Linux.
 	static std::unique_ptr<OnnxScrfdDetector> create(const std::string &dll_path, const std::string &model_path,
 							 const ScrfdDetectorOptions &options, std::string &error);
 	static std::unique_ptr<OnnxScrfdDetector> create(const std::string &dll_path, const std::string &model_path,
@@ -102,9 +106,9 @@ public:
 	bool detect_strided(const uint8_t *rgba, int width, int height, uint32_t stride,
 			    std::vector<FaceDetection> &faces, std::string &error);
 
-	// Execution provider telemetry ("DirectML" or "CPU").
+	// Execution provider telemetry ("DirectML" on Windows GPU, "CUDA" on Linux GPU, or "CPU").
 	const std::string &active_provider() const;
-	// Non-empty when DirectML was requested but initialization fell back to CPU.
+	// Non-empty when GPU EP was requested but initialization fell back to CPU.
 	const std::string &fallback_reason() const;
 
 	// Input geometry introspection & runtime tuning (without reloading the model).

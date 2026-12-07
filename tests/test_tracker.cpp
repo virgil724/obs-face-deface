@@ -285,6 +285,247 @@ void reset_clears_tracks_and_capture_history()
 	CHECK(tracker.predict(100 * kMs).size() == 1);
 }
 
+void crossing_pedestrians_of_different_sizes_do_not_cross_match()
+{
+	FaceTracker tracker;
+	tracker.set_hold_ms(500);
+
+	const float fg_size = 0.18f;
+	const float bg_size = 0.04f;
+	uint64_t t_ms = 1000;
+
+	// Foreground pedestrian walks left-to-right across a distant pedestrian's position.
+	for (int i = 0; i < 12; i++) {
+		const float fg_x = 0.35f + 0.025f * static_cast<float>(i);
+		const float bg_x = 0.52f - 0.004f * static_cast<float>(i);
+		tracker.update(batch(t_ms, {face(fg_x, 0.5f, fg_size), face(bg_x, 0.5f, bg_size)}));
+		const auto &faces = tracker.predict((t_ms + 33) * kMs);
+		CHECK(faces.size() == 2);
+		bool saw_fg = false;
+		bool saw_bg = false;
+		for (const TrackedFace &tf : faces) {
+			if (tf.width > 0.12f) {
+				saw_fg = true;
+				// Foreground mask never explodes into a full-body blob.
+				CHECK(tf.width <= fg_size * 1.65f);
+				CHECK(tf.height <= fg_size * 1.65f);
+			} else {
+				saw_bg = true;
+				// Distant pedestrian stays crisp and never inherits foreground scale.
+				CHECK(tf.width <= bg_size * 1.65f);
+				CHECK(tf.height <= bg_size * 1.65f);
+			}
+		}
+		CHECK(saw_fg && saw_bg);
+		t_ms += 33;
+	}
+
+	// Occlusion test: foreground face drops out while a tiny distant face sits directly
+	// inside the foreground box (center offset 0.02 << 0.75 * 0.18).
+	FaceTracker occluded;
+	occluded.set_hold_ms(500);
+	occluded.update(batch(100, {face(0.50f, 0.50f, fg_size)}));
+	occluded.update(batch(133, {face(0.52f, 0.50f, bg_size)}));
+	const auto &after = occluded.predict(166 * kMs);
+	// Scale-incompatible tiny face must spawn its own track instead of stealing the big track.
+	CHECK(after.size() == 2);
+	bool has_large = false;
+	bool has_small = false;
+	for (const TrackedFace &tf : after) {
+		if (tf.width >= fg_size) {
+			has_large = true;
+			CHECK(tf.width <= fg_size * 1.40f);
+		} else {
+			has_small = true;
+			CHECK(tf.width <= bg_size * 1.15f);
+		}
+	}
+	CHECK(has_large && has_small);
+}
+
+void video_seek_and_whip_pan_never_explode_mask()
+{
+	// 1) Camera whip-pan: extreme per-frame jumps plus a tiny-dt timestamp burst.
+	FaceTracker pan;
+	pan.set_hold_ms(500);
+	const float size = 0.16f;
+	uint64_t t_ms = 1000;
+	float x = 0.10f;
+	for (int i = 0; i < 10; i++) {
+		pan.update(batch(t_ms, {face(x, 0.5f, size)}));
+		const auto &active = pan.predict((t_ms + 120) * kMs);
+		CHECK(!active.empty());
+		bool saw_matched_bounded = false;
+		for (const TrackedFace &tf : active) {
+			// Even any unmatched ghost track held during a whip-pan stays strictly
+			// within (1 + 0.60) * 1.35 = 2.16x face size (never a 5x-10x full-body blob).
+			CHECK(tf.width <= size * 1.60f * 1.35f + 1e-3f);
+			CHECK(tf.height <= size * 1.60f * 1.35f + 1e-3f);
+			// The actively matched track at the latest position stays <= 1.60x face size.
+			if (std::abs(tf.cx - x) < size * 1.2f && tf.width <= size * 1.60f + 1e-3f &&
+			    tf.height <= size * 1.60f + 1e-3f)
+				saw_matched_bounded = true;
+		}
+		CHECK(saw_matched_bounded);
+		t_ms += (i == 4) ? 2 : 33; // Inject a 2ms burst frame glitch.
+		x += 0.10f;                // ~3.0 screen-widths/sec whip-pan.
+	}
+
+	// Even when the face is lost after a whip-pan and enters full hold_ms expansion,
+	// pred_w stays bounded by (1 + 0.60) * 1.35 = 2.16x face size (never 5x-10x blobs).
+	pan.update(batch(t_ms, {}));
+	const auto &held = pan.predict((t_ms + 450) * kMs);
+	CHECK(!held.empty());
+	for (const TrackedFace &tf : held) {
+		CHECK(tf.width <= size * 1.60f * 1.35f + 1e-3f);
+		CHECK(tf.height <= size * 1.60f * 1.35f + 1e-3f);
+	}
+
+	// 2) Sustained fast single-track pan: verify active velocity expansion cap (+60%)
+	// and displacement cap (0.65 * size) hold strictly on a single matched track.
+	FaceTracker fast_pan;
+	fast_pan.set_hold_ms(500);
+	uint64_t fp_ms = 1000;
+	float fp_x = 0.05f;
+	for (int i = 0; i < 15; i++) {
+		fast_pan.update(batch(fp_ms, {face(fp_x, 0.5f, size)}));
+		fp_ms += 33;
+		fp_x += 0.08f; // ~2.42 screen-widths/sec (above kDefaultBounds.max_velocity_abs = 2.0).
+	}
+	const uint64_t fp_last_ms = fp_ms - 33;
+	const std::vector<TrackedFace> fp_now = fast_pan.predict(fp_last_ms * kMs);
+	const std::vector<TrackedFace> fp_ahead = fast_pan.predict((fp_last_ms + 120) * kMs);
+	CHECK(fp_now.size() == 1);
+	CHECK(fp_ahead.size() == 1);
+	CHECK(fp_ahead[0].width <= size * 1.60f + 1e-3f);
+	CHECK(fp_ahead[0].height <= size * 1.01f);
+	CHECK(fp_ahead[0].cx > fp_now[0].cx + 0.05f);
+	CHECK(std::abs(fp_ahead[0].cx - fp_now[0].cx) <= 0.65f * size + 1e-3f);
+
+	// 3) Video seek / stall (> 250ms gap within hold_ms): stale pre-seek velocity is cleared.
+	FaceTracker seek;
+	seek.set_hold_ms(600);
+	const float seek_size = 0.18f;
+	uint64_t s_ms = 1000;
+	float sx = 0.20f;
+	for (int i = 0; i < 12; i++) {
+		seek.update(batch(s_ms, {face(sx, 0.5f, seek_size)}));
+		s_ms += 33;
+		sx += 1.4f * 0.033f;
+	}
+	const uint64_t last_ms = s_ms - 33;
+	const float last_x = sx - 1.4f * 0.033f;
+
+	// Seek forward 350ms (> 250ms velocity reset threshold) with a face near the old spot.
+	const uint64_t post_seek_ms = last_ms + 350;
+	const float post_seek_x = last_x + 0.04f;
+	seek.update(batch(post_seek_ms, {face(post_seek_x, 0.5f, seek_size)}));
+
+	const std::vector<TrackedFace> at_seek = seek.predict(post_seek_ms * kMs);
+	CHECK(at_seek.size() == 1);
+	const std::vector<TrackedFace> after_seek = seek.predict((post_seek_ms + 100) * kMs);
+	CHECK(after_seek.size() == 1);
+	// Velocity was zeroed by the seek gap, so there is no forward drift or velocity bloat.
+	CHECK(std::abs(after_seek[0].cx - at_seek[0].cx) < 1e-4f);
+	CHECK(after_seek[0].width <= seek_size * 1.02f);
+
+	// 4) Anomalous jump (> 1.25 * size) on an already-moving track dampens velocity
+	// instead of injecting a massive spike.
+	FaceTracker jump;
+	const float j_size = 0.16f;
+	uint64_t j_ms = 1000;
+	float jx = 0.10f;
+	for (int i = 0; i < 12; i++) {
+		jump.update(batch(j_ms, {face(jx, 0.5f, j_size)}));
+		j_ms += 33;
+		jx += 1.5f * 0.033f;
+	}
+	const uint64_t j_last_ms = j_ms - 33;
+	const float j_last_x = jx - 1.5f * 0.033f;
+	const std::vector<TrackedFace> before_now = jump.predict(j_last_ms * kMs);
+	const std::vector<TrackedFace> before_ahead = jump.predict((j_last_ms + 50) * kMs);
+	const float pre_jump_step = before_ahead[0].cx - before_now[0].cx;
+
+	// Jump by 0.21f (> 1.25 * 0.16 = 0.20f) over 80ms; still within predicted match gate.
+	const uint64_t j_after_ms = j_last_ms + 80;
+	jump.update(batch(j_after_ms, {face(j_last_x + 0.21f, 0.5f, j_size)}));
+	const std::vector<TrackedFace> after_now = jump.predict(j_after_ms * kMs);
+	const std::vector<TrackedFace> after_ahead = jump.predict((j_after_ms + 50) * kMs);
+	CHECK(after_now.size() == 1);
+	CHECK(after_ahead.size() == 1);
+	const float post_jump_step = after_ahead[0].cx - after_now[0].cx;
+	CHECK(post_jump_step < pre_jump_step * 0.7f);
+	CHECK(after_ahead[0].width <= j_size * 1.60f + 1e-3f);
+}
+
+void normal_fast_head_movement_tracks_smoothly()
+{
+	FaceTracker tracker;
+	const float size = 0.18f;
+	const float vx = 0.9f;
+	const float vy = 0.5f;
+	uint64_t t_ms = 1000;
+	float x = 0.15f;
+	float y = 0.25f;
+
+	for (int i = 0; i < 14; i++) {
+		tracker.update(batch(t_ms, {face(x, y, size)}));
+		t_ms += 33;
+		x += vx * 0.033f;
+		y += vy * 0.033f;
+	}
+
+	// Brief 99ms dropout (2 missed frames) during fast diagonal head movement.
+	const uint64_t resume_ms = (t_ms - 33) + 99;
+	const float resume_x = (x - vx * 0.033f) + vx * 0.099f;
+	const float resume_y = (y - vy * 0.033f) + vy * 0.099f;
+	tracker.update(batch(resume_ms, {face(resume_x, resume_y, size)}));
+
+	const std::vector<TrackedFace> at_resume = tracker.predict(resume_ms * kMs);
+	CHECK(at_resume.size() == 1);
+	CHECK(std::abs(at_resume[0].cx - resume_x) < 0.03f);
+	CHECK(std::abs(at_resume[0].cy - resume_y) < 0.03f);
+
+	// Predictive tracking continues smoothly and expands within bounds.
+	const std::vector<TrackedFace> ahead = tracker.predict((resume_ms + 50) * kMs);
+	CHECK(ahead.size() == 1);
+	CHECK(ahead[0].cx > at_resume[0].cx + 0.03f);
+	CHECK(ahead[0].cy > at_resume[0].cy + 0.015f);
+	CHECK(ahead[0].width > size + 0.03f);
+	CHECK(ahead[0].width <= size * 1.61f);
+	CHECK(ahead[0].height <= size * 1.61f);
+}
+
+void crowd_mode_tightens_expansion_and_matching()
+{
+	FaceTracker normal;
+	FaceTracker crowd;
+	CHECK(!normal.crowd_mode());
+	crowd.set_crowd_mode(true);
+	CHECK(crowd.crowd_mode());
+
+	const float size = 0.12f;
+	const float vx = 0.9f;
+	uint64_t t_ms = 1000;
+	float x = 0.15f;
+	for (int i = 0; i < 15; i++) {
+		const DetectionBatch b = batch(t_ms, {face(x, 0.5f, size)});
+		normal.update(b);
+		crowd.update(b);
+		t_ms += 33;
+		x += vx * 0.033f;
+	}
+
+	const uint64_t eval_ns = (t_ms - 33 + 100) * kMs;
+	const auto &n_faces = normal.predict(eval_ns);
+	const auto &c_faces = crowd.predict(eval_ns);
+	CHECK(n_faces.size() == 1);
+	CHECK(c_faces.size() == 1);
+	// Crowd mode caps velocity expansion tighter (+35% vs +60%) so dense crowds stay crisp.
+	CHECK(c_faces[0].width <= size * 1.36f);
+	CHECK(c_faces[0].width < n_faces[0].width);
+}
+
 } // namespace
 
 int main()
@@ -303,6 +544,10 @@ int main()
 	lost_face_expands_during_hold_with_cap();
 	profile_risk_and_mask_widening();
 	reset_clears_tracks_and_capture_history();
+	crossing_pedestrians_of_different_sizes_do_not_cross_match();
+	video_seek_and_whip_pan_never_explode_mask();
+	normal_fast_head_movement_tracks_smoothly();
+	crowd_mode_tightens_expansion_and_matching();
 	std::printf("all tracker tests passed\n");
 	return 0;
 }

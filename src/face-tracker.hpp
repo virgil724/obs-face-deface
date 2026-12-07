@@ -31,6 +31,12 @@ public:
 		hold_ns_.store(static_cast<uint64_t>(ms) * 1000000ULL, std::memory_order_relaxed);
 	}
 
+	// Tightens matching, velocity, and expansion caps for dense IRL crowds so
+	// masks stay crisp without bleeding onto adjacent pedestrians.
+	void set_crowd_mode(bool enabled) { crowd_mode_.store(enabled, std::memory_order_relaxed); }
+
+	bool crowd_mode() const { return crowd_mode_.load(std::memory_order_relaxed); }
+
 	// Clears all tracks and resets capture history (e.g., on resolution or model change).
 	void reset();
 
@@ -55,5 +61,6 @@ private:
 	std::vector<Track> tracks_;
 	std::vector<TrackedFace> predicted_;
 	std::atomic<uint64_t> hold_ns_{500000000ULL};
+	std::atomic<bool> crowd_mode_{false};
 	uint64_t last_capture_ns_ = 0;
 };

@@ -28,6 +28,11 @@
 
 ARG BUILDER_IMAGE=ubuntu:24.04
 ARG RUNTIME_IMAGE=nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
+# MediaMTX binary bundled at /usr/local/bin/mediamtx so the image can also run
+# `mediamtx` with runOnReady -> /app/deface-relay (see mediamtx.yml.example).
+ARG MEDIAMTX_IMAGE=bluenviron/mediamtx:1.21.3
+
+FROM ${MEDIAMTX_IMAGE} AS mediamtx
 
 # ---------------------------------------------------------------------------
 # Stage 1: Build deface-relay + download/SHA-256-verify ORT 1.21.1 & SCRFD
@@ -68,6 +73,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 COPY --from=builder /src/build-relay/dist/ /app/
+COPY --from=mediamtx /mediamtx /usr/local/bin/mediamtx
 
 # Expose both compute (CUDA/cuDNN ORT) and video (NVDEC/NVENC in FFmpeg) to container
 ENV NVIDIA_VISIBLE_DEVICES=all \

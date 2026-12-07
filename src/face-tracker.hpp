@@ -11,20 +11,28 @@
 
 #include "face-detector.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
 struct TrackedFace {
-	float cx;
-	float cy;
-	float width;
-	float height;
-	float angle;
+	float cx = 0.0f;
+	float cy = 0.0f;
+	float width = 0.0f;
+	float height = 0.0f;
+	float angle = 0.0f;
+	float profile_risk = 0.0f;
 };
 
 class FaceTracker {
 public:
-	void set_hold_ms(uint32_t ms) { hold_ns_ = static_cast<uint64_t>(ms) * 1000000ULL; }
+	void set_hold_ms(uint32_t ms)
+	{
+		hold_ns_.store(static_cast<uint64_t>(ms) * 1000000ULL, std::memory_order_relaxed);
+	}
+
+	// Clears all tracks and resets capture history (e.g., on resolution or model change).
+	void reset();
 
 	// Batches must arrive in capture order; older ones are ignored.
 	void update(const DetectionBatch &batch);
@@ -37,7 +45,7 @@ public:
 
 private:
 	struct Track {
-		float cx, cy, width, height, angle;
+		float cx, cy, width, height, angle, profile_risk;
 		float vx, vy; // Normalized units per second.
 		float measured_x, measured_y;
 		uint64_t updated_ns;
@@ -46,6 +54,6 @@ private:
 
 	std::vector<Track> tracks_;
 	std::vector<TrackedFace> predicted_;
-	uint64_t hold_ns_ = 500000000ULL;
+	std::atomic<uint64_t> hold_ns_{500000000ULL};
 	uint64_t last_capture_ns_ = 0;
 };

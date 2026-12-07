@@ -31,15 +31,22 @@ struct IconPlacement {
 // the mask reveals an unrelated image.
 constexpr float kFeatherSoft = 1.5f;
 constexpr float kFeatherTight = 1.2f;
+// Turned / side-profile faces widen the protective radius by up to +35%.
+constexpr float kProfileRadiusBoost = 0.35f;
 
 inline float face_size_pixels(const TrackedFace &face, uint32_t width, uint32_t height)
 {
 	return std::max(face.width * width, face.height * height);
 }
 
+inline float profile_scale_factor(const TrackedFace &face)
+{
+	return 1.0f + kProfileRadiusBoost * std::clamp(face.profile_risk, 0.0f, 1.0f);
+}
+
 inline FaceCircle face_circle(const TrackedFace &face, uint32_t width, uint32_t height, float feather, float scale)
 {
-	const float inner = face_size_pixels(face, width, height) / 1.7f * scale;
+	const float inner = face_size_pixels(face, width, height) / 1.7f * scale * profile_scale_factor(face);
 	return {face.cx * width, face.cy * height, inner, inner * feather};
 }
 
@@ -50,7 +57,7 @@ inline IconPlacement icon_placement(const TrackedFace &face, uint32_t width, uin
 	const float size = face_size_pixels(face, width, height);
 	const float offset = 0.25f * size;
 	return {face.cx * width + std::sin(face.angle) * offset, face.cy * height - std::cos(face.angle) * offset,
-		1.5f * size * scale, face.angle};
+		1.5f * size * scale * profile_scale_factor(face), face.angle};
 }
 
 inline float blur_sigma_pixels(uint32_t width, float strength)

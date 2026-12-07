@@ -24,6 +24,9 @@ constexpr float kSuppressionThreshold = 0.3f;
 // BlazeFace keypoint order: right eye, left eye, nose, mouth, right ear, left ear.
 constexpr uint32_t kRightEye = 0;
 constexpr uint32_t kLeftEye = 1;
+constexpr uint32_t kNoseTip = 2;
+constexpr uint32_t kRightEar = 4;
+constexpr uint32_t kLeftEar = 5;
 
 struct MediaPipeApi {
 	MpFaceDetectorCreateFn face_detector_create;
@@ -99,6 +102,63 @@ std::string take_error(char *message, const char *fallback)
 }
 
 } // namespace
+
+float compute_profile_risk(const std::array<FaceKeypoint, kBlazeFaceKeypointCount> &keypoints, uint32_t keypoint_count,
+			   float frame_width, float frame_height)
+{
+	if (keypoint_count <= kNoseTip)
+		return 0.0f;
+
+	const float sx = frame_width > 0.0f ? frame_width : 1.0f;
+	const float sy = frame_height > 0.0f ? frame_height : 1.0f;
+
+	const auto scaled = [&](uint32_t index) -> FaceKeypoint {
+		return {keypoints[index].x * sx, keypoints[index].y * sy};
+	};
+
+	const FaceKeypoint r_eye = scaled(kRightEye);
+	const FaceKeypoint l_eye = scaled(kLeftEye);
+	const FaceKeypoint nose = scaled(kNoseTip);
+
+	const float eye_dx = l_eye.x - r_eye.x;
+	const float eye_dy = l_eye.y - r_eye.y;
+	const float eye_span = std::hypot(eye_dx, eye_dy);
+
+	if (eye_span < 1e-4f) {
+		// Eyes nearly coincident: if ears still span a head, the face is in steep profile.
+		if (keypoint_count > kLeftEar) {
+			const FaceKeypoint r_ear = scaled(kRightEar);
+			const FaceKeypoint l_ear = scaled(kLeftEar);
+			if (std::hypot(l_ear.x - r_ear.x, l_ear.y - r_ear.y) > 1e-4f)
+				return 1.0f;
+		}
+		return 0.0f;
+	}
+
+	const float ux = eye_dx / eye_span;
+	const float uy = eye_dy / eye_span;
+	const auto project = [&](const FaceKeypoint &p) { return p.x * ux + p.y * uy; };
+
+	const float eye_mid = 0.5f * (project(r_eye) + project(l_eye));
+	const float eye_half = 0.5f * eye_span;
+	const float nose_proj = project(nose);
+	const float eye_ratio = std::abs(nose_proj - eye_mid) / eye_half;
+	const float eye_risk = std::clamp((eye_ratio - 0.15f) / 0.85f, 0.0f, 1.0f);
+
+	float ear_risk = 0.0f;
+	if (keypoint_count > kLeftEar) {
+		const float r_ear_proj = project(scaled(kRightEar));
+		const float l_ear_proj = project(scaled(kLeftEar));
+		const float ear_half = 0.5f * std::abs(l_ear_proj - r_ear_proj);
+		if (ear_half > 1e-4f) {
+			const float ear_mid = 0.5f * (r_ear_proj + l_ear_proj);
+			const float ear_ratio = std::abs(nose_proj - ear_mid) / ear_half;
+			ear_risk = std::clamp((ear_ratio - 0.15f) / 0.65f, 0.0f, 1.0f);
+		}
+	}
+
+	return std::clamp(std::max(eye_risk, ear_risk), 0.0f, 1.0f);
+}
 
 std::unique_ptr<MediaPipeFaceDetector> MediaPipeFaceDetector::create(const std::string &dll_path,
 								     const std::string &model_path, std::string &error)
@@ -177,10 +237,18 @@ bool MediaPipeFaceDetector::detect(const uint8_t *rgba, int width, int height, s
 		face.height = static_cast<float>(box.bottom - box.top) / height;
 		face.score = detection.categories_count > 0 ? detection.categories[0].score : 0.0f;
 
-		if (detection.keypoints_count > kLeftEye) {
-			const MpNormalizedKeypoint &right = detection.keypoints[kRightEye];
-			const MpNormalizedKeypoint &left = detection.keypoints[kLeftEye];
+		const uint32_t kp_count =
+			std::min<uint32_t>(detection.keypoints_count, static_cast<uint32_t>(kBlazeFaceKeypointCount));
+		for (uint32_t k = 0; k < kp_count; k++)
+			face.keypoints[k] = {detection.keypoints[k].x, detection.keypoints[k].y};
+		face.has_keypoints = (kp_count >= kBlazeFaceKeypointCount);
+
+		if (kp_count > kLeftEye) {
+			const FaceKeypoint &right = face.keypoints[kRightEye];
+			const FaceKeypoint &left = face.keypoints[kLeftEye];
 			face.angle = std::atan2((left.y - right.y) * height, (left.x - right.x) * width);
+			face.profile_risk = compute_profile_risk(face.keypoints, kp_count, static_cast<float>(width),
+								 static_cast<float>(height));
 		}
 		faces.push_back(face);
 	}
@@ -205,22 +273,38 @@ DetectionWorker::~DetectionWorker()
 	thread_.join();
 }
 
-void DetectionWorker::set_model(const std::string &model_path)
+bool DetectionWorker::set_model(const std::string &model_path)
 {
 	{
 		std::lock_guard lock(mutex_);
 		if (model_path == model_path_)
-			return;
+			return false;
 		model_path_ = model_path;
 		model_changed_ = true;
+		generation_++;
+		has_pending_ = false;
+		has_result_ = false;
 	}
 	wake_.notify_all();
+	return true;
 }
 
-void DetectionWorker::submit(const uint8_t *rgba, int width, int height, uint32_t stride, uint64_t capture_ns)
+uint64_t DetectionWorker::invalidate()
+{
+	std::lock_guard lock(mutex_);
+	generation_++;
+	has_pending_ = false;
+	has_result_ = false;
+	return generation_;
+}
+
+void DetectionWorker::submit(const uint8_t *rgba, int width, int height, uint32_t stride, uint64_t capture_ns,
+			     uint64_t generation)
 {
 	{
 		std::lock_guard lock(mutex_);
+		if (generation != 0 && generation != generation_)
+			return;
 		const size_t row_bytes = static_cast<size_t>(width) * 4;
 		pending_.resize(row_bytes * height);
 		for (int y = 0; y < height; y++)
@@ -228,6 +312,7 @@ void DetectionWorker::submit(const uint8_t *rgba, int width, int height, uint32_
 		pending_width_ = width;
 		pending_height_ = height;
 		pending_capture_ns_ = capture_ns;
+		pending_generation_ = generation != 0 ? generation : generation_;
 		has_pending_ = true;
 	}
 	wake_.notify_all();
@@ -261,6 +346,7 @@ void DetectionWorker::run()
 		int width = 0;
 		int height = 0;
 		uint64_t capture_ns = 0;
+		uint64_t generation = 0;
 		std::string new_model;
 		bool load_model = false;
 		bool run_detection = false;
@@ -278,6 +364,7 @@ void DetectionWorker::run()
 				width = pending_width_;
 				height = pending_height_;
 				capture_ns = pending_capture_ns_;
+				generation = pending_generation_;
 				has_pending_ = false;
 				run_detection = true;
 			}
@@ -314,7 +401,10 @@ void DetectionWorker::run()
 			    faces.end());
 
 		std::lock_guard lock(mutex_);
+		if (generation != generation_ || model_changed_)
+			continue;
 		result_.capture_ns = capture_ns;
+		result_.generation = generation;
 		result_.faces = faces;
 		has_result_ = true;
 	}

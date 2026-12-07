@@ -24,7 +24,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -51,6 +53,9 @@ constexpr float kMaxBlurSigmaTexels = 4.0f;
 constexpr float kFallbackBlurStrength = 1.0f;
 constexpr uint64_t kStaleDetectionNs = 1000000000ULL;
 constexpr uint64_t kSourceLookupIntervalNs = 1000000000ULL;
+// Fresh post-transition detections required before clearing a transition cover_all latch.
+constexpr uint32_t kPostTransitionRequiredDetections = 2;
+constexpr uint32_t kOpaqueBlackRgba = 0xFF000000u;
 
 // A staged texture is ready to map without stalling after two frames.
 constexpr uint64_t kReadbackDelayFrames = 2;
@@ -59,7 +64,30 @@ struct StageSlot {
 	gs_stagesurf_t *surface = nullptr;
 	uint64_t frame = 0;
 	uint64_t capture_ns = 0;
+	uint64_t generation = 0;
 	bool pending = false;
+};
+
+// Snapshot of UI settings written by filter_update (UI thread) under settings_mutex
+// and copied onto the video/graphics thread at the start of tick/render.
+struct FilterSettings {
+	MaskType mask_type = MaskType::Blur;
+	float strength = 1.0f;
+	uint32_t solid_color = kOpaqueBlackRgba;
+	float mask_scale = 1.0f;
+	bool invert = false;
+	bool fail_closed = true;
+	bool cover_no_face = false;
+	bool backing_mask = true;
+	uint64_t interval_ns = 0;
+	uint32_t hold_ms = 500;
+	float sticker_offset_x = 0.0f;
+	float sticker_offset_y = 0.0f;
+	bool sticker_rotate = true;
+	std::string sticker_wanted_uuid;
+	std::string icon_wanted_path;
+	std::string background_wanted_path;
+	uint64_t revision = 0;
 };
 
 struct Filter {
@@ -81,7 +109,14 @@ struct Filter {
 	gs_texrender_t *mask_render = nullptr;
 	gs_texrender_t *privacy_render = nullptr;
 	gs_texrender_t *blur_horizontal = nullptr;
+	gs_texrender_t *output_render = nullptr;
 	std::array<gs_texrender_t *, kMaxBlurLevels> blur_levels{};
+
+	// Per-tick output cache for Studio Mode (Preview + Program) so a single tick
+	// never double-renders or double-stages frames.
+	bool processed_frame = false;
+	uint32_t output_width = 0;
+	uint32_t output_height = 0;
 
 	std::array<StageSlot, 3> stages;
 	size_t stage_write = 0;
@@ -90,18 +125,29 @@ struct Filter {
 	uint64_t frame = 0;
 	uint64_t last_stage_ns = 0;
 
+	// State-transition tracking (graphics thread, signaled via atomic from UI callbacks).
+	uint32_t last_width = 0;
+	uint32_t last_height = 0;
+	obs_source_t *last_target = nullptr;
+	bool was_enabled = true;
+	bool was_panic = false;
+	bool transition_latched = true;
+	uint32_t fresh_detections = 0;
+	uint64_t expected_generation = 1;
+	std::atomic<bool> transition_reset_pending{true};
+
 	std::unique_ptr<DetectionWorker> worker;
 	FaceTracker tracker;
 
+	// Loaded images are owned exclusively by the video/graphics thread so
+	// gs_image_file_tick / filter_render never race with filter_update.
 	gs_image_file_t icon = {};
 	gs_image_file_t background = {};
 	std::string icon_path;
 	std::string background_path;
 
-	// Another OBS source drawn on each face. Only the graphics thread touches
-	// the reference; filter_update hands over the wanted UUID through the mutex.
-	std::mutex sticker_mutex;
-	std::string sticker_wanted_uuid;
+	// Another OBS source drawn on each face. Only the video/graphics thread touches
+	// the reference.
 	std::string sticker_uuid;
 	obs_weak_source_t *sticker_source = nullptr;
 	bool sticker_showing = false;
@@ -109,18 +155,16 @@ struct Filter {
 	uint64_t sticker_lookup_ns = 0;
 	gs_texrender_t *sticker_render = nullptr;
 
-	float sticker_offset_x = 0.0f;
-	float sticker_offset_y = 0.0f;
-	bool sticker_rotate = true;
+	// Synchronized UI -> video/graphics settings handoff.
+	std::mutex settings_mutex;
+	FilterSettings pending_settings;
+	FilterSettings active_settings;
 
-	MaskType mask_type = MaskType::Blur;
-	float strength = 1.0f;
-	uint32_t solid_color = 0;
-	float mask_scale = 1.0f;
-	bool invert = false;
-	bool fail_closed = true;
-	bool cover_no_face = false;
-	uint64_t interval_ns = 0;
+	// Instant panic blackout hotkey (registered on parent source in filter_add).
+	std::mutex hotkey_mutex;
+	obs_hotkey_id panic_hotkey = OBS_INVALID_HOTKEY_ID;
+	std::atomic<bool> panic_latched{false};
+	std::atomic<bool> panic_dirty{false};
 };
 
 // The plugin DLL's directory, where libmediapipe.dll is installed next to it.
@@ -242,48 +286,57 @@ gs_texture_t *render_pixelate(Filter *f, gs_texture_t *input, uint32_t width, ui
 	return render_to(f->privacy_render, width, height, [&] {
 		gs_effect_set_texture(f->param_image, input);
 		set_float2(f->param_image_size, static_cast<float>(width), static_cast<float>(height));
-		gs_effect_set_float(f->param_block_size, pixellate_block_pixels(width, height, f->strength));
+		gs_effect_set_float(f->param_block_size,
+				    pixellate_block_pixels(width, height, f->active_settings.strength));
 		draw_technique(f->effect, "Pixellate", input, width, height);
 	});
 }
 
-gs_texture_t *render_solid(Filter *f)
+gs_texture_t *render_solid_to(gs_texrender_t *&target, uint32_t rgba_color)
 {
-	return render_to(f->privacy_render, 1, 1, [&] {
+	return render_to(target, 1, 1, [&] {
 		vec4 color;
-		vec4_from_rgba(&color, f->solid_color | 0xFF000000u);
+		vec4_from_rgba(&color, rgba_color | 0xFF000000u);
 		gs_clear(GS_CLEAR_COLOR, &color, 0.0f, 0);
 	});
 }
 
 // Scaled to fill, as in Moblin's background image mode.
-gs_texture_t *render_background(Filter *f, uint32_t width, uint32_t height)
+gs_texture_t *render_background_to(gs_texrender_t *&target, const gs_image_file_t &bg, uint32_t width, uint32_t height)
 {
-	gs_texture_t *image = f->background.texture;
-	const float image_w = static_cast<float>(f->background.cx);
-	const float image_h = static_cast<float>(f->background.cy);
+	if (!bg.texture || bg.cx == 0 || bg.cy == 0)
+		return nullptr;
+	gs_texture_t *image = bg.texture;
+	const float image_w = static_cast<float>(bg.cx);
+	const float image_h = static_cast<float>(bg.cy);
 	const float scale = std::max(width / image_w, height / image_h);
 	const float draw_w = image_w * scale;
 	const float draw_h = image_h * scale;
 	gs_effect_t *base = obs_get_base_effect(OBS_EFFECT_DEFAULT);
 
-	return render_to(f->privacy_render, width, height, [&] {
+	return render_to(target, width, height, [&] {
+		gs_blend_state_push();
+		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+		vec4 black;
+		vec4_set(&black, 0.0f, 0.0f, 0.0f, 1.0f);
+		gs_clear(GS_CLEAR_COLOR, &black, 0.0f, 0);
 		gs_matrix_translate3f((width - draw_w) * 0.5f, (height - draw_h) * 0.5f, 0.0f);
 		gs_effect_set_texture(gs_effect_get_param_by_name(base, "image"), image);
 		draw_technique(base, "Draw", image, static_cast<uint32_t>(draw_w), static_cast<uint32_t>(draw_h));
+		gs_blend_state_pop();
 	});
 }
 
 gs_texture_t *render_privacy(Filter *f, gs_texture_t *input, uint32_t width, uint32_t height)
 {
-	switch (f->mask_type) {
+	switch (f->active_settings.mask_type) {
 	case MaskType::Pixelate:
 		return render_pixelate(f, input, width, height);
 	case MaskType::Solid:
-		return render_solid(f);
+		return render_solid_to(f->privacy_render, f->active_settings.solid_color);
 	case MaskType::Background:
-		if (f->background.texture)
-			return render_background(f, width, height);
+		if (f->background.texture && f->background.cx > 0 && f->background.cy > 0)
+			return render_background_to(f->privacy_render, f->background, width, height);
 		return render_blur(f, input, width, height, kFallbackBlurStrength);
 	case MaskType::Icon:
 	case MaskType::Source:
@@ -291,7 +344,7 @@ gs_texture_t *render_privacy(Filter *f, gs_texture_t *input, uint32_t width, uin
 	case MaskType::Blur:
 		break;
 	}
-	return render_blur(f, input, width, height, f->strength);
+	return render_blur(f, input, width, height, f->active_settings.strength);
 }
 
 float mask_feather(MaskType type)
@@ -304,7 +357,7 @@ gs_texture_t *render_mask(Filter *f, const std::vector<TrackedFace> &faces, bool
 {
 	const uint32_t mask_w = std::max(width / kMaskDivisor, 1u);
 	const uint32_t mask_h = std::max(height / kMaskDivisor, 1u);
-	const float feather = mask_feather(f->mask_type);
+	const float feather = mask_feather(f->active_settings.mask_type);
 
 	return render_to(f->mask_render, mask_w, mask_h, [&] {
 		vec4 clear;
@@ -317,7 +370,7 @@ gs_texture_t *render_mask(Filter *f, const std::vector<TrackedFace> &faces, bool
 		gs_enable_blending(true);
 		gs_effect_set_float(f->param_inner_ratio, 1.0f / feather);
 		for (const TrackedFace &face : faces) {
-			const FaceCircle circle = face_circle(face, width, height, feather, f->mask_scale);
+			const FaceCircle circle = face_circle(face, width, height, feather, f->active_settings.mask_scale);
 			const float radius = circle.outer_radius / kMaskDivisor;
 			const uint32_t side = static_cast<uint32_t>(std::ceil(radius * 2.0f));
 			if (side == 0)
@@ -331,8 +384,7 @@ gs_texture_t *render_mask(Filter *f, const std::vector<TrackedFace> &faces, bool
 	});
 }
 
-// Draws to the filter's real target, so colors go through sRGB handling like
-// obs_source_process_filter_end would.
+// Draws to the active render target with sRGB handling like obs_source_process_filter_end.
 void draw_output(Filter *f, gs_texture_t *input, gs_texture_t *privacy, gs_texture_t *mask, bool invert, uint32_t width,
 		 uint32_t height)
 {
@@ -348,14 +400,64 @@ void draw_output(Filter *f, gs_texture_t *input, gs_texture_t *privacy, gs_textu
 	gs_enable_framebuffer_srgb(previous_srgb);
 }
 
-void draw_passthrough(gs_texture_t *input, uint32_t width, uint32_t height)
+void draw_texture_srgb(gs_texture_t *texture, uint32_t width, uint32_t height)
 {
 	const bool previous_srgb = gs_framebuffer_srgb_enabled();
 	gs_enable_framebuffer_srgb(true);
 	gs_effect_t *base = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-	gs_effect_set_texture_srgb(gs_effect_get_param_by_name(base, "image"), input);
-	draw_technique(base, "Draw", input, width, height);
+	gs_effect_set_texture_srgb(gs_effect_get_param_by_name(base, "image"), texture);
+	draw_technique(base, "Draw", texture, width, height);
 	gs_enable_framebuffer_srgb(previous_srgb);
+}
+
+// Last-resort fail-closed cover when texrender allocation itself fails.
+void draw_solid_fallback(uint32_t width, uint32_t height, uint32_t rgba_color)
+{
+	gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
+	if (solid) {
+		const bool previous_srgb = gs_framebuffer_srgb_enabled();
+		gs_enable_framebuffer_srgb(true);
+		vec4 color;
+		vec4_from_rgba_srgb(&color, rgba_color | 0xFF000000u);
+		gs_effect_set_vec4(gs_effect_get_param_by_name(solid, "color"), &color);
+		while (gs_effect_loop(solid, "Solid"))
+			gs_draw_sprite(nullptr, 0, width, height);
+		gs_enable_framebuffer_srgb(previous_srgb);
+		return;
+	}
+	vec4 black;
+	vec4_from_rgba(&black, rgba_color | 0xFF000000u);
+	gs_clear(GS_CLEAR_COLOR, &black, 0.0f, 0);
+}
+
+void draw_blackout_cached(Filter *f, uint32_t width, uint32_t height, uint32_t rgba_color)
+{
+	gs_texture_t *tex = render_solid_to(f->output_render, rgba_color);
+	if (tex) {
+		f->output_width = width;
+		f->output_height = height;
+		f->processed_frame = true;
+		draw_texture_srgb(tex, width, height);
+	} else {
+		draw_solid_fallback(width, height, rgba_color);
+	}
+}
+
+void draw_panic_cached(Filter *f, uint32_t width, uint32_t height)
+{
+	gs_texture_t *tex = nullptr;
+	if (f->active_settings.mask_type == MaskType::Background && f->background.texture && f->background.cx > 0 &&
+	    f->background.cy > 0) {
+		tex = render_background_to(f->output_render, f->background, width, height);
+	}
+	if (tex) {
+		f->output_width = width;
+		f->output_height = height;
+		f->processed_frame = true;
+		draw_texture_srgb(tex, width, height);
+		return;
+	}
+	draw_blackout_cached(f, width, height, f->active_settings.solid_color);
 }
 
 struct Sticker {
@@ -382,16 +484,16 @@ void draw_stickers(Filter *f, const Sticker &sticker, const std::vector<TrackedF
 
 	const float aspect = static_cast<float>(sticker.width) / static_cast<float>(sticker.height);
 	for (const TrackedFace &face : faces) {
-		const IconPlacement placement = icon_placement(face, width, height, f->mask_scale);
+		const IconPlacement placement = icon_placement(face, width, height, f->active_settings.mask_scale);
 		const float draw_h = placement.height;
 		const float draw_w = draw_h * aspect;
 		gs_matrix_push();
 		gs_matrix_translate3f(placement.cx, placement.cy, 0.0f);
-		if (f->sticker_rotate)
+		if (f->active_settings.sticker_rotate)
 			gs_matrix_rotaa4f(0.0f, 0.0f, 1.0f, placement.angle);
 		// Offsets are fractions of the drawn height, along the sticker's own axes.
-		gs_matrix_translate3f(-draw_w * 0.5f + f->sticker_offset_x * draw_h,
-				      -draw_h * 0.5f + f->sticker_offset_y * draw_h, 0.0f);
+		gs_matrix_translate3f(-draw_w * 0.5f + f->active_settings.sticker_offset_x * draw_h,
+				      -draw_h * 0.5f + f->active_settings.sticker_offset_y * draw_h, 0.0f);
 		draw_technique(base, "Draw", sticker.texture, static_cast<uint32_t>(draw_w),
 			       static_cast<uint32_t>(draw_h));
 		gs_matrix_pop();
@@ -416,16 +518,12 @@ void release_sticker_source(Filter *f)
 	f->sticker_source = nullptr;
 }
 
-// Resolves the chosen source on the graphics thread. The source may not exist
+// Resolves the chosen source on the video/graphics thread. The source may not exist
 // yet while a scene collection loads, or may be deleted later, so a missing
 // source is looked up again periodically.
 void tick_sticker_source(Filter *f)
 {
-	std::string wanted;
-	{
-		std::lock_guard<std::mutex> lock(f->sticker_mutex);
-		wanted = f->sticker_wanted_uuid;
-	}
+	const std::string &wanted = f->active_settings.sticker_wanted_uuid;
 
 	if (wanted != f->sticker_uuid) {
 		release_sticker_source(f);
@@ -504,17 +602,35 @@ void release_stages(Filter *f)
 	f->stage_write = 0;
 }
 
+// Immediately flushes staging buffers, resets tracker & worker epoch, and latches
+// fail-closed cover_all until K fresh post-transition detections arrive.
+void reset_detection_pipeline(Filter *f)
+{
+	release_stages(f);
+	f->stage_width = 0;
+	f->stage_height = 0;
+	f->last_stage_ns = 0;
+	f->tracker.reset();
+	f->expected_generation = f->worker->invalidate();
+	f->fresh_detections = 0;
+	f->transition_latched = true;
+	f->transition_reset_pending.store(false, std::memory_order_release);
+}
+
 void submit_ready_stages(Filter *f)
 {
 	for (StageSlot &slot : f->stages) {
 		if (!slot.pending || f->frame < slot.frame + kReadbackDelayFrames)
 			continue;
-		uint8_t *data = nullptr;
-		uint32_t stride = 0;
-		if (gs_stagesurface_map(slot.surface, &data, &stride)) {
-			f->worker->submit(data, static_cast<int>(f->stage_width), static_cast<int>(f->stage_height),
-					  stride, slot.capture_ns);
-			gs_stagesurface_unmap(slot.surface);
+		if (slot.generation == f->expected_generation && slot.surface) {
+			uint8_t *data = nullptr;
+			uint32_t stride = 0;
+			if (gs_stagesurface_map(slot.surface, &data, &stride)) {
+				f->worker->submit(data, static_cast<int>(f->stage_width),
+						  static_cast<int>(f->stage_height), stride, slot.capture_ns,
+						  slot.generation);
+				gs_stagesurface_unmap(slot.surface);
+			}
 		}
 		slot.pending = false;
 	}
@@ -524,7 +640,10 @@ void submit_ready_stages(Filter *f)
 // submit_ready_stages on a later frame, so no call here waits on the GPU.
 void stage_detection_frame(Filter *f, gs_texture_t *input, uint32_t width, uint32_t height, uint64_t now_ns)
 {
-	if (now_ns - f->last_stage_ns < f->interval_ns)
+	// During a post-transition latch, bypass interval throttling so K fresh
+	// detections complete as fast as possible.
+	if (!f->transition_latched && f->last_stage_ns != 0 &&
+	    now_ns - f->last_stage_ns < f->active_settings.interval_ns)
 		return;
 
 	const float scale = std::min(1.0f, static_cast<float>(kDetectLongSide) / std::max(width, height));
@@ -550,6 +669,7 @@ void stage_detection_frame(Filter *f, gs_texture_t *input, uint32_t width, uint3
 	gs_stage_texture(slot.surface, scaled);
 	slot.frame = f->frame;
 	slot.capture_ns = now_ns;
+	slot.generation = f->expected_generation;
 	slot.pending = true;
 	f->stage_write = (f->stage_write + 1) % f->stages.size();
 	f->last_stage_ns = now_ns;
@@ -571,26 +691,56 @@ gs_texture_t *capture_input(Filter *f, uint32_t width, uint32_t height)
 	return result;
 }
 
-void load_image(gs_image_file_t &image, std::string &loaded_path, const std::string &path)
+void load_image(gs_image_file_t &image, std::string &loaded_path, const std::string &path, bool in_graphics)
 {
 	if (path == loaded_path)
 		return;
 	loaded_path = path;
 
-	obs_enter_graphics();
+	if (!in_graphics)
+		obs_enter_graphics();
 	gs_image_file_free(&image);
-	obs_leave_graphics();
+	if (!in_graphics)
+		obs_leave_graphics();
 	image = {};
 
 	if (path.empty())
 		return;
 
 	gs_image_file_init(&image, path.c_str());
-	obs_enter_graphics();
+	if (!in_graphics)
+		obs_enter_graphics();
 	gs_image_file_init_texture(&image);
-	obs_leave_graphics();
+	if (!in_graphics)
+		obs_leave_graphics();
 	if (!image.texture)
 		blog(LOG_WARNING, LOG_PREFIX "cannot load image %s", path.c_str());
+}
+
+bool sync_settings(Filter *f)
+{
+	std::lock_guard<std::mutex> lock(f->settings_mutex);
+	if (f->pending_settings.revision == f->active_settings.revision)
+		return false;
+	f->active_settings = f->pending_settings;
+	return true;
+}
+
+void ensure_images_loaded(Filter *f, bool in_graphics)
+{
+	load_image(f->icon, f->icon_path, f->active_settings.icon_wanted_path, in_graphics);
+	load_image(f->background, f->background_path, f->active_settings.background_wanted_path, in_graphics);
+}
+
+void tick_animated_image(gs_image_file_t &image, uint64_t elapsed_ns)
+{
+	if (elapsed_ns == 0 || !image.loaded || !image.is_animated_gif)
+		return;
+	if (gs_image_file_tick(&image, elapsed_ns)) {
+		obs_enter_graphics();
+		gs_image_file_update_texture(&image);
+		obs_leave_graphics();
+	}
 }
 
 std::string module_file(const char *name)
@@ -601,6 +751,38 @@ std::string module_file(const char *name)
 	return result;
 }
 
+bool toggle_panic_latch(Filter *f)
+{
+	bool expected = f->panic_latched.load(std::memory_order_relaxed);
+	while (!f->panic_latched.compare_exchange_weak(expected, !expected, std::memory_order_acq_rel,
+						       std::memory_order_relaxed)) {
+	}
+	const bool now_latched = !expected;
+	f->panic_dirty.store(true, std::memory_order_release);
+	blog(LOG_INFO, LOG_PREFIX "panic blackout %s", now_latched ? "ENABLED" : "DISABLED");
+	return now_latched;
+}
+
+void panic_hotkey_callback(void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed)
+{
+	if (!pressed)
+		return;
+	Filter *f = static_cast<Filter *>(data);
+	toggle_panic_latch(f);
+}
+
+void unregister_panic_hotkey(Filter *f)
+{
+	obs_hotkey_id id = OBS_INVALID_HOTKEY_ID;
+	{
+		std::lock_guard<std::mutex> lock(f->hotkey_mutex);
+		id = f->panic_hotkey;
+		f->panic_hotkey = OBS_INVALID_HOTKEY_ID;
+	}
+	if (id != OBS_INVALID_HOTKEY_ID)
+		obs_hotkey_unregister(id);
+}
+
 // ---- obs_source_info callbacks ----
 
 const char *filter_get_name(void *)
@@ -608,46 +790,83 @@ const char *filter_get_name(void *)
 	return obs_module_text("FaceDeface");
 }
 
+void filter_add(void *data, obs_source_t *parent)
+{
+	Filter *f = static_cast<Filter *>(data);
+	unregister_panic_hotkey(f);
+	if (!parent)
+		return;
+
+	const obs_hotkey_id id = obs_hotkey_register_source(parent, "obs_face_deface.panic_blackout",
+							    obs_module_text("PanicBlackout"), panic_hotkey_callback, f);
+	if (id == OBS_INVALID_HOTKEY_ID) {
+		blog(LOG_WARNING, LOG_PREFIX "failed to register panic blackout hotkey on parent source");
+		return;
+	}
+	std::lock_guard<std::mutex> lock(f->hotkey_mutex);
+	f->panic_hotkey = id;
+}
+
+void filter_remove(void *data, obs_source_t *)
+{
+	Filter *f = static_cast<Filter *>(data);
+	unregister_panic_hotkey(f);
+}
+
+void filter_show(void *data)
+{
+	Filter *f = static_cast<Filter *>(data);
+	f->worker->invalidate();
+	f->transition_reset_pending.store(true, std::memory_order_release);
+}
+
 void filter_update(void *data, obs_data_t *settings)
 {
 	Filter *f = static_cast<Filter *>(data);
 
-	f->mask_type = static_cast<MaskType>(obs_data_get_int(settings, "mask_type"));
-	f->strength = static_cast<float>(obs_data_get_int(settings, "strength")) / 100.0f;
-	f->solid_color = static_cast<uint32_t>(obs_data_get_int(settings, "solid_color"));
-	f->mask_scale = static_cast<float>(obs_data_get_int(settings, "mask_scale")) / 100.0f;
-	f->invert = obs_data_get_bool(settings, "invert");
-	f->fail_closed = obs_data_get_bool(settings, "fail_closed");
-	f->cover_no_face = obs_data_get_bool(settings, "cover_no_face");
-	f->interval_ns = static_cast<uint64_t>(obs_data_get_int(settings, "detection_interval")) * 1000000ULL;
-	f->tracker.set_hold_ms(static_cast<uint32_t>(obs_data_get_int(settings, "hold_ms")));
+	FilterSettings next;
+	next.mask_type = static_cast<MaskType>(obs_data_get_int(settings, "mask_type"));
+	next.strength = static_cast<float>(obs_data_get_int(settings, "strength")) / 100.0f;
+	next.solid_color = static_cast<uint32_t>(obs_data_get_int(settings, "solid_color"));
+	next.mask_scale = static_cast<float>(obs_data_get_int(settings, "mask_scale")) / 100.0f;
+	next.invert = obs_data_get_bool(settings, "invert");
+	next.fail_closed = obs_data_get_bool(settings, "fail_closed");
+	next.cover_no_face = obs_data_get_bool(settings, "cover_no_face");
+	next.backing_mask = obs_data_get_bool(settings, "backing_mask");
+	next.interval_ns = static_cast<uint64_t>(obs_data_get_int(settings, "detection_interval")) * 1000000ULL;
+	next.hold_ms = static_cast<uint32_t>(obs_data_get_int(settings, "hold_ms"));
+	next.sticker_offset_x = static_cast<float>(obs_data_get_int(settings, "sticker_offset_x")) / 100.0f;
+	next.sticker_offset_y = static_cast<float>(obs_data_get_int(settings, "sticker_offset_y")) / 100.0f;
+	next.sticker_rotate = obs_data_get_bool(settings, "sticker_rotate");
+
+	if (next.mask_type == MaskType::Icon) {
+		std::string icon_path = obs_data_get_string(settings, "icon_path");
+		if (icon_path.empty())
+			icon_path = module_file("icons/default.png");
+		next.icon_wanted_path = std::move(icon_path);
+	}
+	if (next.mask_type == MaskType::Source)
+		next.sticker_wanted_uuid = obs_data_get_string(settings, "sticker_source");
+	if (next.mask_type == MaskType::Background)
+		next.background_wanted_path = obs_data_get_string(settings, "background_path");
+
+	f->tracker.set_hold_ms(next.hold_ms);
 	f->worker->set_min_confidence(static_cast<float>(obs_data_get_int(settings, "confidence")) / 100.0f);
 
-	const bool use_short = strcmp(obs_data_get_string(settings, "model"), kModelShort) == 0;
+	const bool use_short = std::strcmp(obs_data_get_string(settings, "model"), kModelShort) == 0;
 	const std::string model =
 		module_file(use_short ? "models/blaze_face_short_range.tflite" : "models/blaze_face_full_range.tflite");
-	if (model.empty())
+	if (model.empty()) {
 		blog(LOG_ERROR, LOG_PREFIX "model file is missing from the plugin data directory");
-	else
-		f->worker->set_model(model);
-
-	std::string icon_path = obs_data_get_string(settings, "icon_path");
-	if (icon_path.empty())
-		icon_path = module_file("icons/default.png");
-	load_image(f->icon, f->icon_path, f->mask_type == MaskType::Icon ? icon_path : std::string());
-
-	f->sticker_offset_x = static_cast<float>(obs_data_get_int(settings, "sticker_offset_x")) / 100.0f;
-	f->sticker_offset_y = static_cast<float>(obs_data_get_int(settings, "sticker_offset_y")) / 100.0f;
-	f->sticker_rotate = obs_data_get_bool(settings, "sticker_rotate");
-	{
-		std::lock_guard<std::mutex> lock(f->sticker_mutex);
-		f->sticker_wanted_uuid = f->mask_type == MaskType::Source
-						 ? std::string(obs_data_get_string(settings, "sticker_source"))
-						 : std::string();
+	} else if (f->worker->set_model(model)) {
+		f->transition_reset_pending.store(true, std::memory_order_release);
 	}
-	load_image(f->background, f->background_path,
-		   f->mask_type == MaskType::Background ? std::string(obs_data_get_string(settings, "background_path"))
-							: std::string());
+
+	{
+		std::lock_guard<std::mutex> lock(f->settings_mutex);
+		next.revision = f->pending_settings.revision + 1;
+		f->pending_settings = std::move(next);
+	}
 }
 
 void *filter_create(obs_data_t *settings, obs_source_t *source)
@@ -685,6 +904,7 @@ void *filter_create(obs_data_t *settings, obs_source_t *source)
 void filter_destroy(void *data)
 {
 	Filter *f = static_cast<Filter *>(data);
+	unregister_panic_hotkey(f);
 
 	const uint64_t count = f->worker->detect_count();
 	if (count > 0)
@@ -700,6 +920,7 @@ void filter_destroy(void *data)
 	gs_texrender_destroy(f->privacy_render);
 	gs_texrender_destroy(f->blur_horizontal);
 	gs_texrender_destroy(f->sticker_render);
+	gs_texrender_destroy(f->output_render);
 	release_sticker_source(f);
 	for (gs_texrender_t *render : f->blur_levels)
 		gs_texrender_destroy(render);
@@ -711,21 +932,97 @@ void filter_destroy(void *data)
 	delete f;
 }
 
-void filter_tick(void *data, float)
+void filter_tick(void *data, float seconds)
 {
 	Filter *f = static_cast<Filter *>(data);
 	f->frame++;
+	f->processed_frame = false;
+
+	sync_settings(f);
+	ensure_images_loaded(f, /*in_graphics=*/false);
 	tick_sticker_source(f);
+
+	const bool enabled = obs_source_enabled(f->source);
+	if (enabled && !f->was_enabled) {
+		f->worker->invalidate();
+		f->transition_reset_pending.store(true, std::memory_order_release);
+	}
+	f->was_enabled = enabled;
+
+	const float clamped_seconds = std::clamp(seconds, 0.0f, 1.0f);
+	const uint64_t elapsed_ns = static_cast<uint64_t>(clamped_seconds * 1e9f);
+	tick_animated_image(f->icon, elapsed_ns);
+	tick_animated_image(f->background, elapsed_ns);
 }
 
 void filter_render(void *data, gs_effect_t *)
 {
 	Filter *f = static_cast<Filter *>(data);
+
+	const bool settings_changed = sync_settings(f);
+	ensure_images_loaded(f, /*in_graphics=*/true);
+	if (settings_changed || f->panic_dirty.exchange(false, std::memory_order_acq_rel))
+		f->processed_frame = false;
+
+	const bool panic_active = f->panic_latched.load(std::memory_order_acquire);
+	if (!panic_active && f->was_panic) {
+		// Panic was just released: flush pre-panic state and wait for fresh detections.
+		f->transition_reset_pending.store(true, std::memory_order_release);
+		f->was_panic = false;
+		f->processed_frame = false;
+	}
+
 	obs_source_t *target = obs_filter_get_target(f->source);
 	const uint32_t width = target ? obs_source_get_base_width(target) : 0;
 	const uint32_t height = target ? obs_source_get_base_height(target) : 0;
-	if (!f->effect || width == 0 || height == 0) {
-		obs_source_skip_video_filter(f->source);
+
+	if (!target || width == 0 || height == 0) {
+		if (f->last_width != 0 || f->last_height != 0 || f->last_target != nullptr) {
+			reset_detection_pipeline(f);
+			f->last_width = 0;
+			f->last_height = 0;
+			f->last_target = nullptr;
+		}
+		f->processed_frame = false;
+		if (!panic_active && !f->active_settings.fail_closed)
+			obs_source_skip_video_filter(f->source);
+		return;
+	}
+
+	if (width != f->last_width || height != f->last_height || target != f->last_target) {
+		if (f->last_width != 0 || f->last_height != 0 || f->last_target != nullptr)
+			reset_detection_pipeline(f);
+		f->last_width = width;
+		f->last_height = height;
+		f->last_target = target;
+		f->processed_frame = false;
+	}
+
+	if (f->transition_reset_pending.exchange(false, std::memory_order_acq_rel)) {
+		reset_detection_pipeline(f);
+		f->processed_frame = false;
+	}
+
+	// Studio Mode per-tick cache: reuse this tick's already-rendered output.
+	if (f->processed_frame && f->output_width == width && f->output_height == height) {
+		if (gs_texture_t *cached = f->output_render ? gs_texrender_get_texture(f->output_render) : nullptr) {
+			draw_texture_srgb(cached, width, height);
+			return;
+		}
+	}
+
+	// Panic blackout takes immediate precedence even if effect/input are unavailable.
+	if (panic_active) {
+		f->was_panic = true;
+		draw_panic_cached(f, width, height);
+		return;
+	}
+
+	if (!f->effect) {
+		if (f->active_settings.fail_closed)
+			draw_blackout_cached(f, width, height, kOpaqueBlackRgba);
+		else
+			obs_source_skip_video_filter(f->source);
 		return;
 	}
 
@@ -736,7 +1033,11 @@ void filter_render(void *data, gs_effect_t *)
 	gs_texture_t *input = capture_input(f, width, height);
 	if (!input) {
 		gs_blend_state_pop();
-		obs_source_skip_video_filter(f->source);
+		reset_detection_pipeline(f);
+		if (f->active_settings.fail_closed)
+			draw_blackout_cached(f, width, height, kOpaqueBlackRgba);
+		else
+			obs_source_skip_video_filter(f->source);
 		return;
 	}
 
@@ -745,39 +1046,82 @@ void filter_render(void *data, gs_effect_t *)
 	stage_detection_frame(f, input, width, height, now_ns);
 
 	DetectionBatch batch;
-	if (f->worker->take_result(batch))
+	if (f->worker->take_result(batch) && batch.generation == f->expected_generation) {
 		f->tracker.update(batch);
+		if (f->transition_latched) {
+			f->fresh_detections++;
+			if (f->fresh_detections >= kPostTransitionRequiredDetections)
+				f->transition_latched = false;
+		}
+	}
 	const std::vector<TrackedFace> &faces = f->tracker.predict(now_ns);
 
 	const uint64_t last_capture_ns = f->tracker.last_capture_ns();
 	const bool detection_stale = last_capture_ns == 0 || now_ns - last_capture_ns > kStaleDetectionNs;
 	// The tracker keeps lost faces for the hold time, so `faces` empties only after it.
-	const bool cover_all = (f->fail_closed && detection_stale) || (f->cover_no_face && faces.empty());
+	const bool cover_all = (f->active_settings.fail_closed && (detection_stale || f->transition_latched)) ||
+			       (f->active_settings.cover_no_face && faces.empty());
+	gs_blend_state_pop();
 
-	const bool use_mask = cover_all || f->invert || (!is_sticker(f->mask_type) && !faces.empty());
+	// Resolve sticker texture before deciding use_mask so a missing/0x0/recursive
+	// sticker falls back to a protective blur mask instead of raw passthrough.
+	Sticker sticker;
+	if (!cover_all && !faces.empty() && is_sticker(f->active_settings.mask_type)) {
+		if (f->active_settings.mask_type == MaskType::Icon)
+			sticker = {f->icon.texture, f->icon.cx, f->icon.cy, false};
+		else if (f->active_settings.mask_type == MaskType::Source)
+			sticker = render_source_sticker(f);
+	}
+	const bool has_valid_sticker = sticker.texture && sticker.width > 0 && sticker.height > 0;
+	const bool sticker_needs_mask = is_sticker(f->active_settings.mask_type) && !faces.empty() &&
+					(!has_valid_sticker || f->active_settings.backing_mask);
+
+	const bool use_mask = cover_all || f->active_settings.invert ||
+			      (!is_sticker(f->active_settings.mask_type) && !faces.empty()) || sticker_needs_mask;
 
 	gs_texture_t *privacy = nullptr;
 	gs_texture_t *mask = nullptr;
 	if (use_mask) {
+		gs_blend_state_push();
+		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
 		privacy = render_privacy(f, input, width, height);
 		mask = render_mask(f, faces, cover_all, width, height);
-	}
-	gs_blend_state_pop();
-
-	Sticker sticker;
-	if (!cover_all && !faces.empty()) {
-		if (f->mask_type == MaskType::Icon)
-			sticker = {f->icon.texture, f->icon.cx, f->icon.cy, false};
-		else if (f->mask_type == MaskType::Source)
-			sticker = render_source_sticker(f);
+		gs_blend_state_pop();
 	}
 
-	if (privacy && mask)
-		draw_output(f, input, privacy, mask, f->invert && !cover_all, width, height);
-	else
-		draw_passthrough(input, width, height);
+	if (use_mask && (!privacy || !mask) && f->active_settings.fail_closed) {
+		draw_blackout_cached(f, width, height, kOpaqueBlackRgba);
+		return;
+	}
 
-	draw_stickers(f, sticker, faces, width, height);
+	gs_texture_t *final_tex = render_to(f->output_render, width, height, [&] {
+		gs_blend_state_push();
+		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+		if (privacy && mask)
+			draw_output(f, input, privacy, mask, f->active_settings.invert && !cover_all, width, height);
+		else
+			draw_texture_srgb(input, width, height);
+		gs_blend_state_pop();
+
+		if (has_valid_sticker)
+			draw_stickers(f, sticker, faces, width, height);
+	});
+
+	if (final_tex) {
+		f->output_width = width;
+		f->output_height = height;
+		f->processed_frame = true;
+		draw_texture_srgb(final_tex, width, height);
+	} else if (f->active_settings.fail_closed && use_mask) {
+		draw_solid_fallback(width, height, kOpaqueBlackRgba);
+	} else {
+		if (privacy && mask)
+			draw_output(f, input, privacy, mask, f->active_settings.invert && !cover_all, width, height);
+		else
+			draw_texture_srgb(input, width, height);
+		if (has_valid_sticker)
+			draw_stickers(f, sticker, faces, width, height);
+	}
 }
 
 bool mask_type_modified(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
@@ -792,6 +1136,20 @@ bool mask_type_modified(obs_properties_t *props, obs_property_t *, obs_data_t *s
 	obs_property_set_visible(obs_properties_get(props, "sticker_offset_x"), is_sticker(type));
 	obs_property_set_visible(obs_properties_get(props, "sticker_offset_y"), is_sticker(type));
 	obs_property_set_visible(obs_properties_get(props, "sticker_rotate"), is_sticker(type));
+	obs_property_set_visible(obs_properties_get(props, "backing_mask"), is_sticker(type));
+	return true;
+}
+
+bool panic_toggle_clicked(obs_properties_t *props, obs_property_t *property, void *data)
+{
+	if (!data)
+		return false;
+	Filter *f = static_cast<Filter *>(data);
+	const bool active = toggle_panic_latch(f);
+	obs_property_set_description(property,
+				     obs_module_text(active ? "PanicBlackout.Disable" : "PanicBlackout.Enable"));
+	if (obs_property_t *status = obs_properties_get(props, "panic_status"))
+		obs_property_set_visible(status, active);
 	return true;
 }
 
@@ -813,6 +1171,17 @@ obs_properties_t *filter_properties(void *data)
 {
 	Filter *f = static_cast<Filter *>(data);
 	obs_properties_t *props = obs_properties_create();
+
+	const bool panic_active = f && f->panic_latched.load(std::memory_order_acquire);
+	obs_property_t *panic_status =
+		obs_properties_add_text(props, "panic_status", obs_module_text("PanicBlackout.Active"), OBS_TEXT_INFO);
+	obs_property_text_set_info_type(panic_status, OBS_TEXT_INFO_WARNING);
+	obs_property_set_visible(panic_status, panic_active);
+
+	obs_property_t *panic_button = obs_properties_add_button(
+		props, "panic_toggle",
+		obs_module_text(panic_active ? "PanicBlackout.Disable" : "PanicBlackout.Enable"), panic_toggle_clicked);
+	obs_property_set_long_description(panic_button, obs_module_text("PanicBlackout.Help"));
 
 	obs_property_t *type = obs_properties_add_list(props, "mask_type", obs_module_text("MaskType"),
 						       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
@@ -852,6 +1221,9 @@ obs_properties_t *filter_properties(void *data)
 								  obs_module_text("StickerOffsetY"), -100, 100, 1),
 				    " %");
 	obs_properties_add_bool(props, "sticker_rotate", obs_module_text("StickerRotate"));
+	obs_property_set_long_description(
+		obs_properties_add_bool(props, "backing_mask", obs_module_text("BackingMask")),
+		obs_module_text("BackingMask.Help"));
 	obs_property_int_set_suffix(obs_properties_add_int_slider(props, "mask_scale", obs_module_text("MaskScale"), 50,
 								  300, 5),
 				    " %");
@@ -872,8 +1244,9 @@ obs_properties_t *filter_properties(void *data)
 								  3000, 50),
 				    " ms");
 	obs_properties_add_bool(detection, "fail_closed", obs_module_text("FailClosed"));
-	obs_property_set_long_description(obs_properties_add_bool(detection, "cover_no_face", obs_module_text("CoverNoFace")),
-					  obs_module_text("CoverNoFace.Help"));
+	obs_property_set_long_description(
+		obs_properties_add_bool(detection, "cover_no_face", obs_module_text("CoverNoFace")),
+		obs_module_text("CoverNoFace.Help"));
 	obs_properties_add_group(props, "detection", obs_module_text("Detection"), OBS_GROUP_NORMAL, detection);
 
 	return props;
@@ -883,12 +1256,13 @@ void filter_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_int(settings, "mask_type", static_cast<long long>(MaskType::Blur));
 	obs_data_set_default_int(settings, "strength", 100);
-	obs_data_set_default_int(settings, "solid_color", 0xFF000000);
+	obs_data_set_default_int(settings, "solid_color", kOpaqueBlackRgba);
 	obs_data_set_default_int(settings, "mask_scale", 100);
 	obs_data_set_default_bool(settings, "invert", false);
 	obs_data_set_default_int(settings, "sticker_offset_x", 0);
 	obs_data_set_default_int(settings, "sticker_offset_y", 0);
 	obs_data_set_default_bool(settings, "sticker_rotate", true);
+	obs_data_set_default_bool(settings, "backing_mask", true);
 	obs_data_set_default_string(settings, "model", kModelFull);
 	obs_data_set_default_int(settings, "confidence", 50);
 	obs_data_set_default_int(settings, "detection_interval", 0);
@@ -907,6 +1281,9 @@ obs_source_info make_filter_info()
 	info.create = filter_create;
 	info.destroy = filter_destroy;
 	info.update = filter_update;
+	info.show = filter_show;
+	info.filter_add = filter_add;
+	info.filter_remove = filter_remove;
 	info.get_defaults = filter_defaults;
 	info.get_properties = filter_properties;
 	info.video_tick = filter_tick;

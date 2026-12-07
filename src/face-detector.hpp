@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -18,20 +19,39 @@
 #include <thread>
 #include <vector>
 
+struct FaceKeypoint {
+	float x = 0.0f;
+	float y = 0.0f;
+};
+
+// BlazeFace 6 keypoints: right eye, left eye, nose tip, mouth center, right ear, left ear.
+constexpr size_t kBlazeFaceKeypointCount = 6;
+
 struct FaceDetection {
 	// Normalized to the image, origin top-left.
-	float cx;
-	float cy;
-	float width;
-	float height;
-	float score;
+	float cx = 0.0f;
+	float cy = 0.0f;
+	float width = 0.0f;
+	float height = 0.0f;
+	float score = 0.0f;
 	// Roll in radians, in pixel space, from the eye keypoints. Positive is
 	// clockwise on screen.
-	float angle;
+	float angle = 0.0f;
+	// Estimated yaw / side-profile risk in [0, 1], derived from keypoint asymmetry.
+	float profile_risk = 0.0f;
+	std::array<FaceKeypoint, kBlazeFaceKeypointCount> keypoints{};
+	bool has_keypoints = false;
 };
+
+// Estimates side-profile risk in [0, 1] from BlazeFace keypoint horizontal asymmetry
+// along the inter-eye axis (roll-invariant).
+float compute_profile_risk(const std::array<FaceKeypoint, kBlazeFaceKeypointCount> &keypoints,
+			   uint32_t keypoint_count = static_cast<uint32_t>(kBlazeFaceKeypointCount),
+			   float frame_width = 1.0f, float frame_height = 1.0f);
 
 struct DetectionBatch {
 	uint64_t capture_ns = 0;
+	uint64_t generation = 0;
 	std::vector<FaceDetection> faces;
 };
 
@@ -67,11 +87,17 @@ public:
 	DetectionWorker &operator=(const DetectionWorker &) = delete;
 
 	// The detector is (re)created on the worker thread, so this never blocks.
-	void set_model(const std::string &model_path);
+	// Returns true when the model path actually changed (which also invalidates in-flight frames).
+	bool set_model(const std::string &model_path);
 	void set_min_confidence(float value) { min_confidence_ = value; }
 
+	// Drops pending/ready frames and advances the generation epoch so in-flight
+	// pre-transition detections are discarded. Returns the new generation id.
+	uint64_t invalidate();
+
 	// Replaces any frame still waiting: only the newest frame matters.
-	void submit(const uint8_t *rgba, int width, int height, uint32_t stride, uint64_t capture_ns);
+	void submit(const uint8_t *rgba, int width, int height, uint32_t stride, uint64_t capture_ns,
+		    uint64_t generation = 0);
 
 	// Moves out the newest result since the last call, if any.
 	bool take_result(DetectionBatch &batch);
@@ -91,11 +117,13 @@ private:
 
 	std::string model_path_;
 	bool model_changed_ = false;
+	uint64_t generation_ = 1;
 
 	std::vector<uint8_t> pending_;
 	int pending_width_ = 0;
 	int pending_height_ = 0;
 	uint64_t pending_capture_ns_ = 0;
+	uint64_t pending_generation_ = 1;
 	bool has_pending_ = false;
 
 	DetectionBatch result_;

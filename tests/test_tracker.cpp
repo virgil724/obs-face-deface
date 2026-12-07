@@ -1,7 +1,9 @@
 // Unit tests for FaceTracker. Exits non-zero on the first failure.
 
 #include "face-tracker.hpp"
+#include "mask-geometry.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -151,6 +153,138 @@ void angle_interpolates_across_the_wrap()
 	CHECK(std::abs(tracker.predict(133 * kMs)[0].angle) > 3.0f);
 }
 
+void velocity_predicted_matching_keeps_fast_face_on_single_track()
+{
+	FaceTracker tracker;
+	const float vx = 1.6f; // Normalized units per second.
+	const float size = 0.15f;
+	uint64_t t_ms = 1000;
+	float x = 0.1f;
+	for (int i = 0; i < 15; i++) {
+		tracker.update(batch(t_ms, {face(x, 0.5f, size)}));
+		t_ms += 33;
+		x += vx * 0.033f;
+	}
+
+	// Simulate a 100ms gap: face moves 0.16 units (> 0.75 * 0.15 = 0.1125 from stale
+	// position, so unpredicted matching would spawn a duplicate track).
+	const uint64_t gap_ms = 100;
+	const uint64_t resume_ms = (t_ms - 33) + gap_ms;
+	const float resume_x = (x - vx * 0.033f) + vx * (gap_ms * 1e-3f);
+	tracker.update(batch(resume_ms, {face(resume_x, 0.5f, size)}));
+
+	const auto &faces = tracker.predict(resume_ms * kMs);
+	CHECK(faces.size() == 1);
+	const float cx_at_resume = faces[0].cx;
+	CHECK(std::abs(cx_at_resume - resume_x) < 0.03f);
+
+	// Velocity survived the gap and still extrapolates forward.
+	const float ahead = tracker.predict((resume_ms + 50) * kMs)[0].cx;
+	CHECK(ahead > cx_at_resume + 0.04f);
+}
+
+void lost_face_expands_during_hold_with_cap()
+{
+	FaceTracker tracker;
+	tracker.set_hold_ms(2000);
+	const float base_size = 0.2f;
+	tracker.update(batch(100, {face(0.5f, 0.5f, base_size)}));
+	tracker.update(batch(133, {})); // Face lost.
+
+	const float w_early = tracker.predict(150 * kMs)[0].width;
+	const float w_mid = tracker.predict(350 * kMs)[0].width;
+	const float w_full = tracker.predict(700 * kMs)[0].width;
+	const float w_late = tracker.predict(1600 * kMs)[0].width;
+
+	CHECK(w_early > base_size);
+	CHECK(w_mid > w_early + 0.01f);
+	CHECK(w_full > w_mid + 0.01f);
+	// Capped at +35% even during a long hold window.
+	CHECK(std::abs(w_full - base_size * 1.35f) < 1e-3f);
+	CHECK(std::abs(w_late - base_size * 1.35f) < 1e-3f);
+
+	// Expires cleanly after hold_ms.
+	CHECK(tracker.predict(2101 * kMs).empty());
+}
+
+void profile_risk_and_mask_widening()
+{
+	// Frontal face: nose centered between eyes and ears.
+	const std::array<FaceKeypoint, kBlazeFaceKeypointCount> frontal = {{
+		{0.45f, 0.45f}, // right eye
+		{0.55f, 0.45f}, // left eye
+		{0.50f, 0.52f}, // nose tip
+		{0.50f, 0.58f}, // mouth
+		{0.38f, 0.50f}, // right ear
+		{0.62f, 0.50f}, // left ear
+	}};
+	const float frontal_risk = compute_profile_risk(frontal, 6, 1920.0f, 1080.0f);
+	CHECK(frontal_risk < 0.05f);
+
+	// Roll-invariant: 45-degree tilted frontal face should still have low profile_risk.
+	const float c = std::cos(0.785398f);
+	const float s = std::sin(0.785398f);
+	std::array<FaceKeypoint, kBlazeFaceKeypointCount> rolled{};
+	for (size_t i = 0; i < kBlazeFaceKeypointCount; i++) {
+		const float dx = frontal[i].x - 0.5f;
+		const float dy = frontal[i].y - 0.5f;
+		rolled[i] = {0.5f + dx * c - dy * s, 0.5f + dx * s + dy * c};
+	}
+	const float rolled_risk = compute_profile_risk(rolled, 6, 1000.0f, 1000.0f);
+	CHECK(rolled_risk < 0.05f);
+
+	// Turned / side-profile face: nose shifts strongly toward one eye and ear.
+	const std::array<FaceKeypoint, kBlazeFaceKeypointCount> profile = {{
+		{0.48f, 0.45f}, // right eye
+		{0.55f, 0.45f}, // left eye
+		{0.555f, 0.52f}, // nose tip past left eye
+		{0.54f, 0.58f}, // mouth
+		{0.39f, 0.50f}, // right ear
+		{0.57f, 0.50f}, // left ear
+	}};
+	const float turned_risk = compute_profile_risk(profile, 6, 1920.0f, 1080.0f);
+	CHECK(turned_risk > 0.75f);
+
+	// Tracker propagates profile_risk and widens more quickly than it shrinks.
+	FaceTracker tracker;
+	FaceDetection f0 = face(0.5f, 0.5f, 0.2f);
+	f0.profile_risk = frontal_risk;
+	FaceDetection f1 = f0;
+	f1.profile_risk = turned_risk;
+	tracker.update(batch(100, {f0}));
+	const TrackedFace tf_frontal = tracker.predict(100 * kMs)[0];
+	tracker.update(batch(133, {f1}));
+	const TrackedFace tf_turned = tracker.predict(133 * kMs)[0];
+	CHECK(tf_turned.profile_risk > 0.5f);
+
+	// Geometry widens mask radius and icon size for turned faces.
+	const FaceCircle c_frontal = face_circle(tf_frontal, 1920, 1080, kFeatherSoft, 1.0f);
+	const FaceCircle c_turned = face_circle(tf_turned, 1920, 1080, kFeatherSoft, 1.0f);
+	CHECK(c_turned.inner_radius > c_frontal.inner_radius * 1.15f);
+	CHECK(c_turned.outer_radius > c_frontal.outer_radius * 1.15f);
+
+	const IconPlacement p_frontal = icon_placement(tf_frontal, 1920, 1080, 1.0f);
+	const IconPlacement p_turned = icon_placement(tf_turned, 1920, 1080, 1.0f);
+	CHECK(p_turned.height > p_frontal.height * 1.15f);
+}
+
+void reset_clears_tracks_and_capture_history()
+{
+	FaceTracker tracker;
+	tracker.update(batch(500, {face(0.5f, 0.5f)}));
+	CHECK(tracker.last_capture_ns() == 500 * kMs);
+	CHECK(tracker.predict(500 * kMs).size() == 1);
+
+	tracker.reset();
+	CHECK(tracker.last_capture_ns() == 0);
+	CHECK(tracker.predict(500 * kMs).empty());
+
+	// Fresh batch after reset is accepted even with a smaller timestamp.
+	tracker.update(batch(100, {face(0.3f, 0.4f)}));
+	CHECK(tracker.last_capture_ns() == 100 * kMs);
+	CHECK(tracker.predict(100 * kMs).size() == 1);
+}
+
 } // namespace
 
 int main()
@@ -165,6 +299,10 @@ int main()
 	size_grows_faster_than_it_shrinks();
 	out_of_order_batch_is_ignored();
 	angle_interpolates_across_the_wrap();
+	velocity_predicted_matching_keeps_fast_face_on_single_track();
+	lost_face_expands_during_hold_with_cap();
+	profile_risk_and_mask_widening();
+	reset_clears_tracks_and_capture_history();
 	std::printf("all tracker tests passed\n");
 	return 0;
 }

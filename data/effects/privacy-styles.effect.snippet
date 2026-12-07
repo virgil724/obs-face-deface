@@ -1,0 +1,175 @@
+// ============================================================================
+// P1 Privacy Style Shaders — Ready-to-merge snippet for data/effects/face-mask.effect
+// ============================================================================
+//
+// Merge instructions:
+//   1. Append the `uniform` declarations below after the existing uniforms in
+//      `data/effects/face-mask.effect`.
+//   2. Append the helper functions and pixel shaders below `PSComposite`.
+//   3. Append the four `technique` blocks at the bottom of `face-mask.effect`.
+//
+// All shaders reuse `ViewProj`, `image`, `privacy`, `mask`, `image_size`,
+// `block_size`, `invert`, `linear_clamp`, `VertData`, and `VSDefault` already
+// defined in `data/effects/face-mask.effect`.
+// ============================================================================
+
+// ---- Additional Uniforms ----
+
+uniform texture2d clean_plate;           // CleanPlateComposite: captured static background frame.
+uniform texture2d static_mask_tex;       // StaticZonesUnion: optional static PNG exclusion mask.
+
+uniform float4 solid_core_color;         // SolidCoreFeathered: opaque core RGBA (sRGB-matched).
+uniform float core_threshold;            // SolidCoreFeathered / CleanPlate: mask >= threshold -> 100% opaque [0.05..0.95].
+
+uniform float max_face_px;               // PixellateAdaptive: largest active face extent in output pixels.
+uniform float min_block_face_ratio;      // PixellateAdaptive: min block size / max_face_px (e.g. 0.14 -> <= ~7 blocks/face).
+
+uniform float clean_plate_opacity;       // CleanPlateComposite: blend strength [0..1] (default 1.0).
+
+uniform float4 zone_rect_0;              // StaticZonesUnion: normalized (x0, y0, x1, y1), (0,0,0,0) if disabled.
+uniform float4 zone_rect_1;
+uniform float4 zone_rect_2;
+uniform float4 zone_rect_3;
+uniform float has_static_mask_tex;       // StaticZonesUnion: 1.0 when static_mask_tex is bound.
+uniform float static_mask_use_alpha;     // StaticZonesUnion: 1.0 reads .a, 0.0 reads Rec.601 luma.
+uniform float static_mask_threshold;     // StaticZonesUnion: normalized cutoff [0..1].
+uniform float static_mask_invert;        // StaticZonesUnion: 1.0 inverts static_mask_tex polarity.
+
+// ---- Helper Functions ----
+
+// Adaptive Mosaic Floor helper: scales the minimum pixel block size with the
+// largest active face's pixel extent so extreme close-ups remain non-reversible
+// (defeating neural depixelization). Snaps to whole blocks along the longest side
+// to avoid shimmering on live video.
+float adaptive_block_size(float base_block, float face_px, float face_ratio, float2 img_size)
+{
+	float floor_block = max(face_px, 0.0) * max(face_ratio, 0.0);
+	float target = max(max(base_block, floor_block), 1.0);
+	float longest = max(max(img_size.x, img_size.y), 1.0);
+	float cells = max(floor(longest / target), 1.0);
+	return longest / cells;
+}
+
+// Evaluates whether normalized `uv` lies inside a packed static exclusion rect
+// (x0, y0, x1, y1). Inactive zones have x1 <= x0 or y1 <= y0 and return 0.0.
+float sample_zone_rect(float2 uv, float4 r)
+{
+	if (r.z <= r.x || r.w <= r.y)
+		return 0.0;
+	if (uv.x >= r.x && uv.x <= r.z && uv.y >= r.y && uv.y <= r.w)
+		return 1.0;
+	return 0.0;
+}
+
+// ---- Pixel Shaders ----
+
+// 1. Solid-Core Feathered:
+// Strictly non-reversible privacy fill. Anywhere `m >= core_threshold` is 100%
+// opaque solid_core_color (zero source pixel leakage); outside the core it
+// feathers smoothly to 0 so the mask edge blends naturally with the scene.
+float4 PSSolidCoreFeathered(VertData v_in) : TARGET
+{
+	float m = mask.Sample(linear_clamp, v_in.uv).r;
+	m = lerp(m, 1.0 - m, invert);
+	float thresh = clamp(core_threshold, 0.05, 0.99);
+	float factor = (m >= thresh) ? 1.0 : smoothstep(0.0, thresh, m);
+	float4 src = image.Sample(linear_clamp, v_in.uv);
+	return lerp(src, float4(solid_core_color.rgb, src.a), factor);
+}
+
+// 2. Adaptive Pixellate (Mosaic Floor):
+// Enforces a face-size-proportional minimum block size on the GPU, then runs
+// the same shimmer-free 4x4 block average as PSPixellate.
+float4 PSPixellateAdaptive(VertData v_in) : TARGET
+{
+	float effective_block = adaptive_block_size(block_size, max_face_px, min_block_face_ratio, image_size);
+	float2 block = floor(v_in.uv * image_size / effective_block) * effective_block;
+	float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+	for (int y = 0; y < 4; y++) {
+		for (int x = 0; x < 4; x++) {
+			float2 p = block + (float2(float(x), float(y)) + 0.5) * 0.25 * effective_block;
+			sum += image.Sample(linear_clamp, p / image_size);
+		}
+	}
+	return sum / 16.0;
+}
+
+// 3. Clean-Plate Inpainting Composite:
+// Replaces masked pixels with a captured static clean-plate background texture.
+// Uses a hard opaque core (`m >= core_threshold`) so subject facial features
+// never ghost through the replacement, with smooth feathering along the perimeter.
+float4 PSCleanPlateComposite(VertData v_in) : TARGET
+{
+	float m = mask.Sample(linear_clamp, v_in.uv).r;
+	m = lerp(m, 1.0 - m, invert);
+	float thresh = clamp(core_threshold, 0.05, 0.99);
+	float factor = ((m >= thresh) ? 1.0 : smoothstep(0.0, thresh, m)) * saturate(clean_plate_opacity);
+	float4 src = image.Sample(linear_clamp, v_in.uv);
+	float4 plate = clean_plate.Sample(linear_clamp, v_in.uv);
+	return lerp(src, float4(plate.rgb, src.a), factor);
+}
+
+// 4. Static Exclusion Zone Union:
+// Combines the dynamic face mask texture (`mask`) with up to 4 normalized
+// rectangular exclusion zones and an optional static PNG alpha/luma mask:
+//     out = max(dynamic_mask, static_zones_mask, static_png_mask)
+// Outputs premultiplied white (m, m, m, m) matching `PSFaceMask`.
+float4 PSStaticZonesUnion(VertData v_in) : TARGET
+{
+	float dyn = mask.Sample(linear_clamp, v_in.uv).r;
+
+	float z = sample_zone_rect(v_in.uv, zone_rect_0);
+	z = max(z, sample_zone_rect(v_in.uv, zone_rect_1));
+	z = max(z, sample_zone_rect(v_in.uv, zone_rect_2));
+	z = max(z, sample_zone_rect(v_in.uv, zone_rect_3));
+
+	float tex_m = 0.0;
+	if (has_static_mask_tex > 0.5) {
+		float4 s = static_mask_tex.Sample(linear_clamp, v_in.uv);
+		float luma = dot(s.rgb, float3(0.299, 0.587, 0.114));
+		float raw = lerp(luma, s.a, saturate(static_mask_use_alpha));
+		raw = lerp(raw, 1.0 - raw, saturate(static_mask_invert));
+		tex_m = (raw >= static_mask_threshold) ? raw : 0.0;
+	}
+
+	float m = max(dyn, max(z, tex_m));
+	return float4(m, m, m, m);
+}
+
+// ---- Techniques ----
+
+technique SolidCoreFeathered
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSSolidCoreFeathered(v_in);
+	}
+}
+
+technique PixellateAdaptive
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSPixellateAdaptive(v_in);
+	}
+}
+
+technique CleanPlateComposite
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSCleanPlateComposite(v_in);
+	}
+}
+
+technique StaticZonesUnion
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSStaticZonesUnion(v_in);
+	}
+}

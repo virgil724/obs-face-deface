@@ -22,6 +22,8 @@ try {
     foreach ($Path in @(
             "$ObsDir\obs-plugins\64bit\obs-face-deface.dll",
             "$ObsDir\obs-plugins\64bit\libmediapipe.dll",
+            "$ObsDir\obs-plugins\64bit\onnxruntime.dll",
+            "$ObsDir\obs-plugins\64bit\DirectML.dll",
             "$ObsDir\data\obs-plugins\obs-face-deface")) {
         if (Test-Path $Path) { Remove-Item $Path -Recurse -Force }
     }

@@ -1,5 +1,6 @@
 #include "face-detector.hpp"
 #include "mediapipe-capi.h"
+#include "onnx-scrfd-detector.hpp"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -20,6 +21,7 @@ namespace {
 // to its results, so dragging the slider does not reload the model.
 constexpr float kDetectorFloorConfidence = 0.2f;
 constexpr float kSuppressionThreshold = 0.3f;
+constexpr float kScrfdIouThreshold = 0.4f;
 constexpr size_t kMaxPendingLookaheadFrames = 4;
 constexpr size_t kMaxCompletedBatches = 16;
 
@@ -46,6 +48,32 @@ std::wstring to_wide(const std::string &utf8)
 	std::wstring wide(length, L'\0');
 	MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), length);
 	return wide;
+}
+
+std::string to_utf8(const std::wstring &wide)
+{
+	if (wide.empty())
+		return {};
+	const int length = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0,
+					       nullptr, nullptr);
+	if (length <= 0)
+		return {};
+	std::string utf8(static_cast<size_t>(length), '\0');
+	WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(), length, nullptr,
+			    nullptr);
+	return utf8;
+}
+
+std::string resolve_ort_dll_path(const std::string &configured_ort_path, const std::string &mp_dll_path)
+{
+	if (!configured_ort_path.empty())
+		return configured_ort_path;
+	if (mp_dll_path.empty())
+		return {};
+	const std::filesystem::path p(to_wide(mp_dll_path));
+	if (_wcsicmp(p.filename().wstring().c_str(), L"onnxruntime.dll") == 0)
+		return mp_dll_path;
+	return to_utf8((p.parent_path() / L"onnxruntime.dll").wstring());
 }
 
 template<typename Fn> bool resolve(HMODULE module, const char *name, Fn &out, std::string &error)
@@ -334,8 +362,16 @@ bool DetectionWorker::set_scenario_config(const ScenarioWorkerConfig &config)
 			(config.mode == ScenarioMode::PersonSilhouette) &&
 			(mode_changed || config.person_seg_model_path != prev.person_seg_model_path);
 
+		const bool scrfd_needed_now = (config.mode == ScenarioMode::OutdoorIrl);
+		const bool scrfd_needed_prev = (prev.mode == ScenarioMode::OutdoorIrl);
+		const bool scrfd_changed =
+			(scrfd_needed_now != scrfd_needed_prev) ||
+			(scrfd_needed_now && (config.scrfd_model_path != prev.scrfd_model_path ||
+					      config.ort_dll_path != prev.ort_dll_path ||
+					      config.scrfd_use_directml != prev.scrfd_use_directml));
+
 		structural_change = mode_changed || face_changed || pose_changed || hand_changed || head_seg_changed ||
-				    person_seg_changed;
+				    person_seg_changed || scrfd_changed;
 		scenario_config_ = config;
 		if (structural_change) {
 			config_changed_ = true;
@@ -353,6 +389,18 @@ std::string DetectionWorker::last_error_message() const
 {
 	std::lock_guard lock(error_mutex_);
 	return last_error_;
+}
+
+std::string DetectionWorker::active_provider() const
+{
+	std::lock_guard lock(error_mutex_);
+	return active_provider_;
+}
+
+std::string DetectionWorker::provider_fallback_reason() const
+{
+	std::lock_guard lock(error_mutex_);
+	return provider_fallback_reason_;
 }
 
 uint64_t DetectionWorker::invalidate()
@@ -414,11 +462,15 @@ void DetectionWorker::run()
 	std::unique_ptr<PoseHeadFallback> pose_fallback;
 	std::unique_ptr<HandKeepMaskDetector> hand_detector;
 	std::unique_ptr<PrivacySegmenter> segmenter;
+	std::unique_ptr<OnnxScrfdDetector> scrfd_detector;
 
 	std::string loaded_face_model;
 	std::string loaded_pose_model;
 	std::string loaded_hand_model;
 	std::string loaded_seg_model;
+	std::string loaded_scrfd_model;
+	std::string loaded_scrfd_ort_dll;
+	bool loaded_scrfd_use_dml = true;
 	SegmentationMode loaded_seg_mode = SegmentationMode::SelfieLandscape;
 
 	ScenarioWorkerConfig active_cfg{};
@@ -447,6 +499,11 @@ void DetectionWorker::run()
 		reported_error.clear();
 		std::lock_guard lock(error_mutex_);
 		last_error_.clear();
+	};
+	const auto set_provider_telemetry = [&](const std::string &provider, const std::string &fallback) {
+		std::lock_guard lock(error_mutex_);
+		active_provider_ = provider;
+		provider_fallback_reason_ = fallback;
 	};
 
 	for (;;) {
@@ -479,6 +536,7 @@ void DetectionWorker::run()
 			const bool need_head_seg = (active_cfg.mode == ScenarioMode::HeadSegmentation);
 			const bool need_person_seg = (active_cfg.mode == ScenarioMode::PersonSilhouette);
 			const bool need_seg = need_head_seg || need_person_seg;
+			const bool need_scrfd = (active_cfg.mode == ScenarioMode::OutdoorIrl);
 
 			// Release models not needed by the active scenario mode immediately.
 			if (!need_face) {
@@ -496,6 +554,12 @@ void DetectionWorker::run()
 			if (!need_seg) {
 				segmenter.reset();
 				loaded_seg_model.clear();
+			}
+			if (!need_scrfd) {
+				scrfd_detector.reset();
+				loaded_scrfd_model.clear();
+				loaded_scrfd_ort_dll.clear();
+				set_provider_telemetry("", "");
 			}
 
 			bool all_ok = true;
@@ -591,6 +655,41 @@ void DetectionWorker::run()
 							loaded_seg_mode = wanted_seg_mode;
 							loaded_seg_model = wanted_seg_path;
 						} else {
+							record_err(err);
+						}
+					}
+				}
+			}
+
+			if (need_scrfd) {
+				const std::string ort_dll = resolve_ort_dll_path(active_cfg.ort_dll_path, dll_path_);
+				if (!scrfd_detector || loaded_scrfd_model != active_cfg.scrfd_model_path ||
+				    loaded_scrfd_ort_dll != ort_dll ||
+				    loaded_scrfd_use_dml != active_cfg.scrfd_use_directml) {
+					scrfd_detector.reset();
+					loaded_scrfd_model.clear();
+					loaded_scrfd_ort_dll.clear();
+					if (active_cfg.scrfd_model_path.empty()) {
+						set_provider_telemetry("", "");
+						record_err("SCRFD ONNX model file is missing");
+					} else {
+						ScrfdDetectorOptions opts{};
+						opts.use_gpu = active_cfg.scrfd_use_directml;
+						opts.device_id = 0;
+						opts.input_long_side = active_cfg.scrfd_long_side;
+						opts.score_threshold = kDetectorFloorConfidence;
+						opts.iou_threshold = kScrfdIouThreshold;
+						std::string err;
+						scrfd_detector = OnnxScrfdDetector::create(
+							ort_dll, active_cfg.scrfd_model_path, opts, err);
+						if (scrfd_detector) {
+							loaded_scrfd_model = active_cfg.scrfd_model_path;
+							loaded_scrfd_ort_dll = ort_dll;
+							loaded_scrfd_use_dml = active_cfg.scrfd_use_directml;
+							set_provider_telemetry(scrfd_detector->active_provider(),
+									       scrfd_detector->fallback_reason());
+						} else {
+							set_provider_telemetry("", "");
 							record_err(err);
 						}
 					}
@@ -822,6 +921,24 @@ void DetectionWorker::run()
 			batch.mask_width = seg_mask.width;
 			batch.mask_height = seg_mask.height;
 			batch.raster_mask = std::move(seg_mask.data);
+			break;
+		}
+
+		case ScenarioMode::OutdoorIrl: {
+			if (!scrfd_detector) {
+				ok = false;
+				error = "SCRFD detector not initialized";
+				break;
+			}
+			scrfd_detector->set_input_long_side(active_cfg.scrfd_long_side);
+			ok = scrfd_detector->detect(current.pixels.data(), current.width, current.height, faces, error);
+			if (!ok)
+				break;
+			faces.erase(std::remove_if(faces.begin(), faces.end(),
+						   [&](const FaceDetection &face) {
+							   return face.score < min_confidence;
+						   }),
+				    faces.end());
 			break;
 		}
 		}

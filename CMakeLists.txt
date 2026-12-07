@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(obs-face-deface VERSION 0.4.1 LANGUAGES CXX)
+project(obs-face-deface VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -26,12 +26,14 @@ add_library(face-core STATIC
 )
 target_include_directories(face-core PUBLIC src)
 
-set(ORT_DML_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/external/onnxruntime-dml/include")
+set(ORT_DML_DIR "${CMAKE_SOURCE_DIR}/external/onnxruntime-dml")
+set(ORT_DML_INCLUDE_DIR "${ORT_DML_DIR}/include")
 if(NOT EXISTS "${ORT_DML_INCLUDE_DIR}/onnxruntime_c_api.h" OR NOT EXISTS "${ORT_DML_INCLUDE_DIR}/dml_provider_factory.h")
-  message(FATAL_ERROR "Run scripts/setup-ort-directml.ps1 first: ONNX Runtime DirectML headers missing in ${ORT_DML_INCLUDE_DIR}")
+  message(FATAL_ERROR "Run scripts/setup-deps.ps1 first: ONNX Runtime DirectML headers missing in ${ORT_DML_INCLUDE_DIR}")
 endif()
 target_include_directories(face-core SYSTEM PRIVATE "${ORT_DML_INCLUDE_DIR}")
-set(ORT_DML_DLL "${CMAKE_SOURCE_DIR}/external/onnxruntime-dml/onnxruntime.dll")
+set(ORT_DML_DLL "${ORT_DML_DIR}/onnxruntime.dll")
+set(DIRECTML_DLL "${ORT_DML_DIR}/DirectML.dll")
 
 set(MEDIAPIPE_DLL "${CMAKE_SOURCE_DIR}/external/mediapipe/libmediapipe.dll")
 if(NOT EXISTS "${MEDIAPIPE_DLL}")
@@ -101,6 +103,31 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE PLUGIN_VERSION="${PROJECT_VER
 set(STAGE_DIR "${CMAKE_BINARY_DIR}/stage")
 set(STAGE_BIN "${STAGE_DIR}/obs-plugins/64bit")
 set(STAGE_DATA "${STAGE_DIR}/data/obs-plugins/${PROJECT_NAME}")
+set(EXTRA_STAGE_COMMANDS)
+if(EXISTS "${ORT_DML_DLL}")
+  list(APPEND EXTRA_STAGE_COMMANDS
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ORT_DML_DLL}" "${STAGE_BIN}")
+endif()
+if(EXISTS "${DIRECTML_DLL}")
+  list(APPEND EXTRA_STAGE_COMMANDS
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DIRECTML_DLL}" "${STAGE_BIN}")
+endif()
+if(EXISTS "${ORT_DML_DIR}/LICENSE")
+  list(APPEND EXTRA_STAGE_COMMANDS
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ORT_DML_DIR}/LICENSE" "${STAGE_DATA}/licenses/onnxruntime-LICENSE")
+endif()
+if(EXISTS "${ORT_DML_DIR}/ThirdPartyNotices.txt")
+  list(APPEND EXTRA_STAGE_COMMANDS
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ORT_DML_DIR}/ThirdPartyNotices.txt" "${STAGE_DATA}/licenses/onnxruntime-ThirdPartyNotices.txt")
+endif()
+if(EXISTS "${ORT_DML_DIR}/DirectML-LICENSE.txt")
+  list(APPEND EXTRA_STAGE_COMMANDS
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ORT_DML_DIR}/DirectML-LICENSE.txt" "${STAGE_DATA}/licenses/DirectML-LICENSE.txt")
+endif()
+if(EXISTS "${ORT_DML_DIR}/DirectML-ThirdPartyNotices.txt")
+  list(APPEND EXTRA_STAGE_COMMANDS
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ORT_DML_DIR}/DirectML-ThirdPartyNotices.txt" "${STAGE_DATA}/licenses/DirectML-ThirdPartyNotices.txt")
+endif()
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E make_directory "${STAGE_BIN}" "${STAGE_DATA}"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:${PROJECT_NAME}>" "${MEDIAPIPE_DLL}" "${STAGE_BIN}"
@@ -109,5 +136,6 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/LICENSE" "${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.md" "${STAGE_DATA}/licenses"
   COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_SOURCE_DIR}/external/mediapipe/LICENSE" "${STAGE_DATA}/licenses/mediapipe-LICENSE"
   COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_SOURCE_DIR}/external/mediapipe/NOTICE" "${STAGE_DATA}/licenses/mediapipe-NOTICE"
+  ${EXTRA_STAGE_COMMANDS}
   VERBATIM
 )

@@ -81,6 +81,8 @@ const char *scenario_monitor_label(ScenarioMode mode)
 		return "HEAD SEG";
 	case ScenarioMode::PersonSilhouette:
 		return "PERSON SILH";
+	case ScenarioMode::OutdoorIrl:
+		return "OUTDOOR IRL";
 	case ScenarioMode::FaceMask:
 	default:
 		return "FACE MASK";
@@ -102,6 +104,8 @@ uint32_t multiclass_flags_for_coverage(HeadSegCoverage cov)
 
 constexpr const char *kModelFull = "full";
 constexpr const char *kModelShort = "short";
+constexpr const char *kScrfdModel10g = "scrfd_10g";
+constexpr const char *kScrfdModel25g = "scrfd_2.5g";
 
 constexpr uint32_t kDetectLongSide = 640;
 constexpr uint32_t kHeadSegLongSide = 256;
@@ -163,6 +167,11 @@ struct FilterSettings {
 	bool overhead_180_detect = true;
 	uint32_t intrusion_cooldown_ms = 5000;
 	HeadSegCoverage head_seg_coverage = HeadSegCoverage::HeadHairFace;
+
+	// v0.5.0: Outdoor IRL Crowd Mode (ONNX Runtime DirectML + SCRFD) & Crowd Tracker.
+	int irl_detect_res = 960;
+	bool scrfd_use_directml = true;
+	bool crowd_tracker_mode = false;
 
 	MaskType mask_type = MaskType::Blur;
 	float strength = 1.0f;
@@ -323,6 +332,7 @@ struct Filter {
 	bool last_batch_model_ready = true;
 	bool pose_fallback_active = false;
 	std::string last_published_name;
+	std::string last_logged_provider;
 
 	// P2: HandcamGuard face-intrusion blackout latch.
 	std::atomic<bool> intrusion_latched{false};
@@ -362,12 +372,12 @@ struct Filter {
 	std::atomic<bool> panic_dirty{false};
 };
 
-// The plugin DLL's directory, where libmediapipe.dll is installed next to it.
-std::string mediapipe_dll_path()
+// Resolves a companion DLL (libmediapipe.dll / onnxruntime.dll) next to obs-face-deface.dll.
+std::string plugin_sibling_dll_path(const wchar_t *dll_name)
 {
 	HMODULE module = nullptr;
 	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-			   reinterpret_cast<LPCWSTR>(&mediapipe_dll_path), &module);
+			   reinterpret_cast<LPCWSTR>(&plugin_sibling_dll_path), &module);
 	std::wstring path(MAX_PATH, L'\0');
 	for (;;) {
 		const DWORD length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
@@ -378,7 +388,7 @@ std::string mediapipe_dll_path()
 		path.resize(path.size() * 2);
 	}
 	path.resize(path.find_last_of(L"\\/") + 1);
-	path += L"libmediapipe.dll";
+	path += dll_name;
 
 	const int size = WideCharToMultiByte(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), nullptr, 0,
 					     nullptr, nullptr);
@@ -386,6 +396,38 @@ std::string mediapipe_dll_path()
 	WideCharToMultiByte(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), utf8.data(), size, nullptr,
 			    nullptr);
 	return utf8;
+}
+
+std::string mediapipe_dll_path()
+{
+	return plugin_sibling_dll_path(L"libmediapipe.dll");
+}
+
+std::string onnxruntime_dll_path()
+{
+	return plugin_sibling_dll_path(L"onnxruntime.dll");
+}
+
+std::string format_outdoor_irl_note(const Filter *f, bool use_directml)
+{
+	std::string provider_label;
+	if (f && f->worker) {
+		const std::string active = f->worker->active_provider();
+		const std::string fallback = f->worker->provider_fallback_reason();
+		if (active == "DirectML") {
+			provider_label = obs_module_text("OutdoorIrl.ProviderDml");
+		} else if (active == "CPU") {
+			provider_label = fallback.empty() ? obs_module_text("OutdoorIrl.ProviderCpu")
+							  : obs_module_text("OutdoorIrl.ProviderCpuFallback");
+		}
+	}
+	if (provider_label.empty()) {
+		provider_label = obs_module_text(use_directml ? "OutdoorIrl.ProviderPendingDml"
+							      : "OutdoorIrl.ProviderPendingCpu");
+	}
+	char buf[512];
+	std::snprintf(buf, sizeof(buf), obs_module_text("OutdoorIrl.Note"), provider_label.c_str());
+	return buf;
 }
 
 float current_video_fps()
@@ -1019,6 +1061,7 @@ void reset_detection_pipeline(Filter *f)
 	f->uploaded_raster_mask_seq = 0;
 	f->last_batch_model_ready = true;
 	f->pose_fallback_active = false;
+	f->last_logged_provider.clear();
 	f->intrusion_clean_frames = 0;
 	if (f->lookahead_pool)
 		f->lookahead_pool->ring().clear();
@@ -1066,8 +1109,11 @@ void stage_detection_frame(Filter *f, gs_texture_t *input, uint32_t width, uint3
 	    now_ns - f->last_stage_ns < f->active_settings.interval_ns)
 		return;
 
-	const uint32_t target_long_side =
-		(f->active_settings.scenario_mode == ScenarioMode::HeadSegmentation) ? kHeadSegLongSide : kDetectLongSide;
+	uint32_t target_long_side = kDetectLongSide;
+	if (f->active_settings.scenario_mode == ScenarioMode::HeadSegmentation)
+		target_long_side = kHeadSegLongSide;
+	else if (f->active_settings.scenario_mode == ScenarioMode::OutdoorIrl)
+		target_long_side = static_cast<uint32_t>(std::clamp(f->active_settings.irl_detect_res, 640, 1280));
 	const float scale = std::min(1.0f, static_cast<float>(target_long_side) / std::max(width, height));
 	const uint32_t detect_w = std::max(static_cast<uint32_t>(width * scale), 1u);
 	const uint32_t detect_h = std::max(static_cast<uint32_t>(height * scale), 1u);
@@ -1367,8 +1413,8 @@ void filter_update(void *data, obs_data_t *settings)
 	Filter *f = static_cast<Filter *>(data);
 
 	FilterSettings next;
-	const long long raw_scenario =
-		std::clamp<long long>(obs_data_get_int(settings, "scenario_mode"), 0, 3);
+	const long long raw_scenario = std::clamp<long long>(obs_data_get_int(settings, "scenario_mode"), 0,
+							     static_cast<long long>(ScenarioMode::OutdoorIrl));
 	next.scenario_mode = static_cast<ScenarioMode>(raw_scenario);
 	next.pose_fallback = obs_data_get_bool(settings, "pose_fallback");
 	next.keep_hands_only = obs_data_get_bool(settings, "keep_hands_only");
@@ -1389,6 +1435,13 @@ void filter_update(void *data, obs_data_t *settings)
 		std::clamp<long long>(obs_data_get_int(settings, "intrusion_cooldown_ms"), 0, 60000));
 	next.head_seg_coverage = static_cast<HeadSegCoverage>(
 		std::clamp<long long>(obs_data_get_int(settings, "head_seg_coverage"), 0, 2));
+
+	const long long raw_irl_res = obs_data_get_int(settings, "irl_detect_res");
+	next.irl_detect_res = (raw_irl_res == 640 || raw_irl_res == 960 || raw_irl_res == 1280)
+				      ? static_cast<int>(raw_irl_res)
+				      : 960;
+	next.scrfd_use_directml = obs_data_get_bool(settings, "scrfd_use_directml");
+	next.crowd_tracker_mode = obs_data_get_bool(settings, "crowd_tracker_mode");
 
 	next.mask_type = static_cast<MaskType>(obs_data_get_int(settings, "mask_type"));
 	next.strength = static_cast<float>(obs_data_get_int(settings, "strength")) / 100.0f;
@@ -1457,9 +1510,14 @@ void filter_update(void *data, obs_data_t *settings)
 
 	f->tracker.set_hold_ms(next.hold_ms);
 	f->release_tracker.set_hold_ms(next.hold_ms);
+	const bool enable_crowd = (next.scenario_mode == ScenarioMode::OutdoorIrl) || next.crowd_tracker_mode;
+	f->tracker.set_crowd_mode(enable_crowd);
+	f->release_tracker.set_crowd_mode(enable_crowd);
 	f->worker->set_min_confidence(next.min_confidence);
 
 	const bool use_short = std::strcmp(obs_data_get_string(settings, "model"), kModelShort) == 0;
+	const char *raw_scrfd = obs_data_get_string(settings, "scrfd_model");
+	const bool use_scrfd_25g = raw_scrfd && std::strcmp(raw_scrfd, kScrfdModel25g) == 0;
 	ScenarioWorkerConfig worker_cfg;
 	worker_cfg.mode = next.scenario_mode;
 	worker_cfg.face_model_path =
@@ -1477,6 +1535,10 @@ void filter_update(void *data, obs_data_t *settings)
 		next.workspace_roi_enabled ? WorkspaceRoiMode::Union : WorkspaceRoiMode::None;
 	worker_cfg.workspace_roi = next.workspace_roi;
 	worker_cfg.multiclass_flags = multiclass_flags_for_coverage(next.head_seg_coverage);
+	worker_cfg.ort_dll_path = onnxruntime_dll_path();
+	worker_cfg.scrfd_model_path = module_file(use_scrfd_25g ? "models/scrfd_2.5g.onnx" : "models/scrfd_10g.onnx");
+	worker_cfg.scrfd_long_side = next.irl_detect_res;
+	worker_cfg.scrfd_use_directml = next.scrfd_use_directml;
 
 	if (f->worker->set_scenario_config(worker_cfg))
 		f->transition_reset_pending.store(true, std::memory_order_release);
@@ -1835,6 +1897,21 @@ void filter_render(void *data, gs_effect_t *)
 
 			f->last_inference_ms = batch.inference_ms;
 			f->pose_fallback_active = batch.pose_fallback_used;
+			if (batch.scenario == ScenarioMode::OutdoorIrl) {
+				const std::string provider = f->worker->active_provider();
+				if (!provider.empty() && provider != f->last_logged_provider) {
+					f->last_logged_provider = provider;
+					const std::string fallback = f->worker->provider_fallback_reason();
+					if (!fallback.empty()) {
+						blog(LOG_WARNING,
+						     LOG_PREFIX "Outdoor IRL SCRFD using %s provider (DirectML fallback: %s)",
+						     provider.c_str(), fallback.c_str());
+					} else {
+						blog(LOG_INFO, LOG_PREFIX "Outdoor IRL SCRFD active provider: %s",
+						     provider.c_str());
+					}
+				}
+			}
 			if (!batch.faces.empty()) {
 				float min_s = 1.0f;
 				for (const FaceDetection &d : batch.faces)
@@ -2208,17 +2285,19 @@ bool mask_type_modified(obs_properties_t *props, obs_property_t *, obs_data_t *s
 bool scenario_mode_modified(void *priv, obs_properties_t *props, obs_property_t *, obs_data_t *settings)
 {
 	Filter *f = static_cast<Filter *>(priv);
-	const ScenarioMode mode = static_cast<ScenarioMode>(
-		std::clamp<long long>(obs_data_get_int(settings, "scenario_mode"), 0, 3));
+	const ScenarioMode mode = static_cast<ScenarioMode>(std::clamp<long long>(
+		obs_data_get_int(settings, "scenario_mode"), 0, static_cast<long long>(ScenarioMode::OutdoorIrl)));
 	const bool is_face = (mode == ScenarioMode::FaceMask);
 	const bool is_handcam = (mode == ScenarioMode::HandcamGuard);
 	const bool is_head_seg = (mode == ScenarioMode::HeadSegmentation);
 	const bool is_person_seg = (mode == ScenarioMode::PersonSilhouette);
+	const bool is_outdoor_irl = (mode == ScenarioMode::OutdoorIrl);
 
 	const bool keep_hands = obs_data_get_bool(settings, "keep_hands_only");
 	const bool roi_enabled = obs_data_get_bool(settings, "workspace_roi_enabled");
 	const bool intr_latch = obs_data_get_bool(settings, "intrusion_latch");
 	const bool intr_active = f && f->intrusion_latched.load(std::memory_order_acquire);
+	const bool use_dml = obs_data_get_bool(settings, "scrfd_use_directml");
 
 	obs_property_set_visible(obs_properties_get(props, "pose_fallback"), is_face);
 	obs_property_set_visible(obs_properties_get(props, "keep_hands_only"), is_handcam);
@@ -2238,12 +2317,23 @@ bool scenario_mode_modified(void *priv, obs_properties_t *props, obs_property_t 
 	obs_property_set_visible(obs_properties_get(props, "head_seg_note"), is_head_seg);
 	obs_property_set_visible(obs_properties_get(props, "person_seg_note"), is_person_seg);
 
+	obs_property_set_visible(obs_properties_get(props, "scrfd_model"), is_outdoor_irl);
+	obs_property_set_visible(obs_properties_get(props, "irl_detect_res"), is_outdoor_irl);
+	obs_property_set_visible(obs_properties_get(props, "scrfd_use_directml"), is_outdoor_irl);
+	if (obs_property_t *irl_note = obs_properties_get(props, "outdoor_irl_note")) {
+		obs_property_set_visible(irl_note, is_outdoor_irl);
+		const std::string note_text = format_outdoor_irl_note(f, use_dml);
+		obs_property_set_description(irl_note, note_text.c_str());
+	}
+
 	const bool uses_blazeface = is_face || (is_handcam && (intr_latch || !keep_hands));
+	const bool uses_face_boxes = is_face || is_outdoor_irl || (is_handcam && !keep_hands);
 	obs_property_set_visible(obs_properties_get(props, "invert"), !(is_handcam && keep_hands));
 	obs_property_set_visible(obs_properties_get(props, "model"), uses_blazeface);
-	obs_property_set_visible(obs_properties_get(props, "confidence"), uses_blazeface);
-	obs_property_set_visible(obs_properties_get(props, "hold_ms"), is_face || (is_handcam && !keep_hands));
-	obs_property_set_visible(obs_properties_get(props, "cover_no_face"), is_face || (is_handcam && !keep_hands));
+	obs_property_set_visible(obs_properties_get(props, "confidence"), uses_blazeface || is_outdoor_irl);
+	obs_property_set_visible(obs_properties_get(props, "hold_ms"), uses_face_boxes);
+	obs_property_set_visible(obs_properties_get(props, "crowd_tracker_mode"), is_face);
+	obs_property_set_visible(obs_properties_get(props, "cover_no_face"), uses_face_boxes);
 	return true;
 }
 
@@ -2397,6 +2487,8 @@ obs_properties_t *filter_properties(void *data)
 				  static_cast<long long>(ScenarioMode::HeadSegmentation));
 	obs_property_list_add_int(scenario, obs_module_text("ScenarioMode.PersonSilhouette"),
 				  static_cast<long long>(ScenarioMode::PersonSilhouette));
+	obs_property_list_add_int(scenario, obs_module_text("ScenarioMode.OutdoorIrl"),
+				  static_cast<long long>(ScenarioMode::OutdoorIrl));
 	obs_property_set_long_description(scenario, obs_module_text("ScenarioMode.Help"));
 	obs_property_set_modified_callback2(scenario, scenario_mode_modified, f);
 
@@ -2460,6 +2552,28 @@ obs_properties_t *filter_properties(void *data)
 	obs_property_t *person_note =
 		obs_properties_add_text(props, "person_seg_note", obs_module_text("PersonSilh.Note"), OBS_TEXT_INFO);
 	obs_property_text_set_info_type(person_note, OBS_TEXT_INFO_NORMAL);
+
+	// v0.5.0: Outdoor IRL Crowd Mode controls (ONNX Runtime DirectML GPU + SCRFD).
+	obs_property_t *scrfd_model = obs_properties_add_list(props, "scrfd_model", obs_module_text("OutdoorIrl.Model"),
+							      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(scrfd_model, obs_module_text("OutdoorIrl.Model.10g"), kScrfdModel10g);
+	obs_property_list_add_string(scrfd_model, obs_module_text("OutdoorIrl.Model.25g"), kScrfdModel25g);
+
+	obs_property_t *irl_res = obs_properties_add_list(props, "irl_detect_res", obs_module_text("OutdoorIrl.Res"),
+							  OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(irl_res, obs_module_text("OutdoorIrl.Res.640"), 640);
+	obs_property_list_add_int(irl_res, obs_module_text("OutdoorIrl.Res.960"), 960);
+	obs_property_list_add_int(irl_res, obs_module_text("OutdoorIrl.Res.1280"), 1280);
+
+	obs_property_t *use_dml =
+		obs_properties_add_bool(props, "scrfd_use_directml", obs_module_text("OutdoorIrl.UseDirectML"));
+	obs_property_set_long_description(use_dml, obs_module_text("OutdoorIrl.UseDirectML.Help"));
+	obs_property_set_modified_callback2(use_dml, scenario_mode_modified, f);
+
+	const std::string irl_note_text = format_outdoor_irl_note(f, true);
+	obs_property_t *irl_note =
+		obs_properties_add_text(props, "outdoor_irl_note", irl_note_text.c_str(), OBS_TEXT_INFO);
+	obs_property_text_set_info_type(irl_note, OBS_TEXT_INFO_NORMAL);
 
 	obs_property_t *type = obs_properties_add_list(props, "mask_type", obs_module_text("MaskType"),
 						       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
@@ -2553,6 +2667,9 @@ obs_properties_t *filter_properties(void *data)
 	obs_property_int_set_suffix(obs_properties_add_int_slider(detection, "hold_ms", obs_module_text("HoldTime"), 0,
 								  3000, 50),
 				    " ms");
+	obs_property_set_long_description(
+		obs_properties_add_bool(detection, "crowd_tracker_mode", obs_module_text("CrowdTrackerMode")),
+		obs_module_text("CrowdTrackerMode.Help"));
 	obs_properties_add_bool(detection, "fail_closed", obs_module_text("FailClosed"));
 	obs_property_set_long_description(
 		obs_properties_add_bool(detection, "cover_no_face", obs_module_text("CoverNoFace")),
@@ -2643,6 +2760,10 @@ void filter_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "intrusion_cooldown_ms", 5000);
 	obs_data_set_default_int(settings, "head_seg_coverage",
 				 static_cast<long long>(HeadSegCoverage::HeadHairFace));
+	obs_data_set_default_string(settings, "scrfd_model", kScrfdModel10g);
+	obs_data_set_default_int(settings, "irl_detect_res", 960);
+	obs_data_set_default_bool(settings, "scrfd_use_directml", true);
+	obs_data_set_default_bool(settings, "crowd_tracker_mode", false);
 
 	obs_data_set_default_int(settings, "mask_type", static_cast<long long>(MaskType::Blur));
 	obs_data_set_default_int(settings, "strength", 100);

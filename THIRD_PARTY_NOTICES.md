@@ -2,9 +2,18 @@
 
 ## MediaPipe
 
-`libmediapipe.dll` and the BlazeFace models are from MediaPipe, Copyright The
-MediaPipe Authors, under the Apache License 2.0. `src/mediapipe-capi.h` mirrors its
-C API. See `mediapipe-LICENSE` and `mediapipe-NOTICE`.
+`libmediapipe.dll` and the MediaPipe models (BlazeFace, Selfie Segmentation, Hand Landmarker, Pose Landmarker) are from MediaPipe, Copyright The MediaPipe Authors, under the Apache License 2.0. `src/mediapipe-capi.h` mirrors its C API. See `mediapipe-LICENSE` and `mediapipe-NOTICE`.
+
+## ONNX Runtime & DirectML
+
+`onnxruntime.dll` (Microsoft.ML.OnnxRuntime.DirectML) is Copyright (c) Microsoft Corporation, licensed under the MIT License. See `onnxruntime-LICENSE` and `onnxruntime-ThirdPartyNotices.txt`.
+
+`DirectML.dll` (Microsoft.AI.DirectML) is Copyright (c) Microsoft Corporation, redistributable under the Microsoft DirectML license terms. See `DirectML-LICENSE.txt` and `DirectML-ThirdPartyNotices.txt`.
+
+## InsightFace SCRFD Models
+
+`scrfd_2.5g.onnx` and `scrfd_10g.onnx` are extracted from InsightFace v0.7 (`buffalo_m` / `buffalo_l`), Copyright InsightFace Authors. Pretrained InsightFace model weights are distributed for non-commercial research/personal use; review the InsightFace license terms before commercial redistribution:
+https://github.com/deepinsight/insightface
 
 ## Moblin
 

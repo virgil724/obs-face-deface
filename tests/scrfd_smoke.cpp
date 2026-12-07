@@ -22,6 +22,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -402,6 +403,113 @@ size_t count_above(const std::vector<FaceDetection> &faces, float conf)
 	return n;
 }
 
+bool wait_for_worker_batch(DetectionWorker &worker, DetectionBatch &out, int timeout_ms = 5000)
+{
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	while (std::chrono::steady_clock::now() < deadline) {
+		if (worker.take_result(out))
+			return true;
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	return false;
+}
+
+void test_worker_outdoor_irl_fail_closed()
+{
+	std::string logged_err;
+	DetectionWorker worker("C:\\nonexistent_obs_deface_dir\\libmediapipe.dll",
+			       [&](const std::string &err) { logged_err = err; });
+	ScenarioWorkerConfig cfg{};
+	cfg.mode = ScenarioMode::OutdoorIrl;
+	cfg.ort_dll_path = "C:\\nonexistent_obs_deface_dir\\onnxruntime.dll";
+	cfg.scrfd_model_path = "C:\\nonexistent_obs_deface_dir\\scrfd_10g.onnx";
+	cfg.scrfd_long_side = 960;
+	cfg.scrfd_use_directml = true;
+	CHECK(worker.set_scenario_config(cfg));
+
+	const std::vector<uint8_t> frame(64u * 64u * 4u, 128u);
+	worker.submit(frame.data(), 64, 64, 64u * 4u, 1000000ULL, 0, 1);
+
+	DetectionBatch batch{};
+	CHECK(wait_for_worker_batch(worker, batch, 3000));
+	CHECK(batch.scenario == ScenarioMode::OutdoorIrl);
+	CHECK(!batch.model_ready);
+	CHECK(batch.faces.empty());
+	CHECK(worker.has_model_error());
+	CHECK(!worker.last_error_message().empty());
+	CHECK(worker.active_provider().empty());
+}
+
+void test_worker_outdoor_irl_live(const std::string &ort_dll, const std::string &models_dir)
+{
+	std::string last_err;
+	DetectionWorker worker(ort_dll, [&](const std::string &err) { last_err = err; });
+	worker.set_min_confidence(0.45f);
+
+	const std::vector<uint8_t> synth = make_synthetic_1080p(960, 540);
+	const uint32_t stride = 960u * 4u;
+
+	// 1. Real SCRFD-2.5G @ 960 with DirectML GPU (or CPU fallback).
+	ScenarioWorkerConfig cfg{};
+	cfg.mode = ScenarioMode::OutdoorIrl;
+	cfg.ort_dll_path = ort_dll;
+	cfg.scrfd_model_path = join_path(models_dir, "scrfd_2.5g.onnx");
+	cfg.scrfd_long_side = 960;
+	cfg.scrfd_use_directml = true;
+	CHECK(worker.set_scenario_config(cfg));
+
+	worker.submit(synth.data(), 960, 540, stride, 1000000ULL, 0, 1);
+	DetectionBatch batch{};
+	CHECK(wait_for_worker_batch(worker, batch, 10000));
+	CHECK(batch.scenario == ScenarioMode::OutdoorIrl);
+	CHECK(batch.model_ready);
+	CHECK(batch.inference_ms > 0.0f);
+	CHECK(!worker.has_model_error());
+	const std::string provider_25g = worker.active_provider();
+	CHECK(provider_25g == "DirectML" || provider_25g == "CPU");
+
+	// 2. Runtime resolution switch (960 -> 1280) without model reload.
+	cfg.scrfd_long_side = 1280;
+	CHECK(!worker.set_scenario_config(cfg));
+	worker.submit(synth.data(), 960, 540, stride, 2000000ULL, 0, 2);
+	CHECK(wait_for_worker_batch(worker, batch, 10000));
+	CHECK(batch.model_ready);
+	CHECK(batch.frame_id == 2);
+
+	// 3. Structural switch to SCRFD-10G @ 960.
+	cfg.scrfd_model_path = join_path(models_dir, "scrfd_10g.onnx");
+	cfg.scrfd_long_side = 960;
+	CHECK(worker.set_scenario_config(cfg));
+	worker.submit(synth.data(), 960, 540, stride, 3000000ULL, 0, 3);
+	CHECK(wait_for_worker_batch(worker, batch, 10000));
+	CHECK(batch.scenario == ScenarioMode::OutdoorIrl);
+	CHECK(batch.model_ready);
+	CHECK(batch.inference_ms > 0.0f);
+	CHECK(!worker.has_model_error());
+
+	// 4. Explicit CPU provider switch.
+	cfg.scrfd_use_directml = false;
+	CHECK(worker.set_scenario_config(cfg));
+	worker.submit(synth.data(), 960, 540, stride, 4000000ULL, 0, 4);
+	CHECK(wait_for_worker_batch(worker, batch, 10000));
+	CHECK(batch.model_ready);
+	CHECK(worker.active_provider() == "CPU");
+
+	// 5. Missing SCRFD model path -> must fail closed (model_ready == false, has_model_error == true).
+	cfg.scrfd_model_path = join_path(models_dir, "nonexistent_scrfd_model.onnx");
+	CHECK(worker.set_scenario_config(cfg));
+	worker.submit(synth.data(), 960, 540, stride, 5000000ULL, 0, 5);
+	CHECK(wait_for_worker_batch(worker, batch, 5000));
+	CHECK(batch.scenario == ScenarioMode::OutdoorIrl);
+	CHECK(!batch.model_ready);
+	CHECK(batch.faces.empty());
+	CHECK(worker.has_model_error());
+	CHECK(worker.active_provider().empty());
+
+	std::printf("[worker] DetectionWorker OutdoorIrl (2.5G=%s, 10G, CPU toggle, missing-model fail-closed) OK\n",
+		    provider_25g.c_str());
+}
+
 int run_live_smoke(const std::string &ort_dll, const std::string &models_dir, const std::string &mp_dll,
 		   const std::string &png_dir)
 {
@@ -632,6 +740,8 @@ int run_live_smoke(const std::string &ort_dll, const std::string &models_dir, co
 		}
 	}
 
+	test_worker_outdoor_irl_live(ort_dll, models_dir);
+
 	return g_failures == 0 ? 0 : 1;
 }
 
@@ -643,6 +753,7 @@ int main(int argc, char **argv)
 	test_preprocess_nchw();
 	test_decode_scrfd_9_outputs_and_nms();
 	test_missing_dll_clean_error();
+	test_worker_outdoor_irl_fail_closed();
 
 	if (g_failures != 0) {
 		std::fprintf(stderr, "Unit tests failed (%d failures)\n", g_failures);

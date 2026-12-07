@@ -58,6 +58,7 @@ enum class ScenarioMode : int {
 	HandcamGuard = 1,
 	HeadSegmentation = 2,
 	PersonSilhouette = 3,
+	OutdoorIrl = 4,
 };
 
 enum class RasterMaskKind : uint8_t {
@@ -90,6 +91,12 @@ struct ScenarioWorkerConfig {
 
 	// HeadSegmentation mode options.
 	uint32_t multiclass_flags = MulticlassMaskFlags::kHeadHairFace;
+
+	// OutdoorIrl mode (ONNX Runtime DirectML GPU + InsightFace SCRFD) options.
+	std::string ort_dll_path;
+	std::string scrfd_model_path;
+	int scrfd_long_side = 960;
+	bool scrfd_use_directml = true;
 };
 
 struct DetectionBatch {
@@ -156,6 +163,10 @@ public:
 	bool has_model_error() const { return model_error_.load(std::memory_order_acquire); }
 	std::string last_error_message() const;
 
+	// Execution provider telemetry for OutdoorIrl ("DirectML" / "CPU", or empty).
+	std::string active_provider() const;
+	std::string provider_fallback_reason() const;
+
 	// Drops pending/ready frames and advances the generation epoch so in-flight
 	// pre-transition detections are discarded. Returns the new generation id.
 	uint64_t invalidate();
@@ -203,6 +214,8 @@ private:
 	std::atomic<bool> model_error_{false};
 	mutable std::mutex error_mutex_;
 	std::string last_error_;
+	std::string active_provider_;
+	std::string provider_fallback_reason_;
 	std::atomic<uint64_t> detect_count_{0};
 	std::atomic<uint64_t> detect_total_ns_{0};
 };

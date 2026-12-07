@@ -17,6 +17,9 @@ add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 add_library(face-core STATIC
   src/face-detector.cpp
   src/face-tracker.cpp
+  src/motion-tripwire.cpp
+  src/static-zones.cpp
+  src/lookahead-ring.cpp
 )
 target_include_directories(face-core PUBLIC src)
 
@@ -31,6 +34,10 @@ if(BUILD_TESTING)
   add_executable(test_tracker tests/test_tracker.cpp)
   target_link_libraries(test_tracker PRIVATE face-core)
   add_test(NAME tracker COMMAND test_tracker)
+
+  add_executable(test_privacy_core tests/test_privacy_core.cpp)
+  target_link_libraries(test_privacy_core PRIVATE face-core)
+  add_test(NAME privacy_core COMMAND test_privacy_core)
 
   add_executable(detector_smoke tests/detector_smoke.cpp)
   target_link_libraries(detector_smoke PRIVATE face-core)
@@ -51,6 +58,7 @@ endif()
 add_library(${PROJECT_NAME} MODULE
   src/plugin-main.cpp
   src/face-deface-filter.cpp
+  src/safety-monitor.cpp
   src/mask-geometry.hpp
 )
 target_include_directories(${PROJECT_NAME} PRIVATE

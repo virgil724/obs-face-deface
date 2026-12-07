@@ -22,8 +22,16 @@ add_library(face-core STATIC
   src/lookahead-ring.cpp
   src/privacy-segmenter.cpp
   src/hand-pose-guard.cpp
+  src/onnx-scrfd-detector.cpp
 )
 target_include_directories(face-core PUBLIC src)
+
+set(ORT_DML_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/external/onnxruntime-dml/include")
+if(NOT EXISTS "${ORT_DML_INCLUDE_DIR}/onnxruntime_c_api.h" OR NOT EXISTS "${ORT_DML_INCLUDE_DIR}/dml_provider_factory.h")
+  message(FATAL_ERROR "Run scripts/setup-ort-directml.ps1 first: ONNX Runtime DirectML headers missing in ${ORT_DML_INCLUDE_DIR}")
+endif()
+target_include_directories(face-core SYSTEM PRIVATE "${ORT_DML_INCLUDE_DIR}")
+set(ORT_DML_DLL "${CMAKE_SOURCE_DIR}/external/onnxruntime-dml/onnxruntime.dll")
 
 set(MEDIAPIPE_DLL "${CMAKE_SOURCE_DIR}/external/mediapipe/libmediapipe.dll")
 if(NOT EXISTS "${MEDIAPIPE_DLL}")
@@ -52,6 +60,15 @@ if(BUILD_TESTING)
      AND EXISTS "${CMAKE_SOURCE_DIR}/data/models/hand_landmarker.task"
      AND EXISTS "${CMAKE_SOURCE_DIR}/data/models/pose_landmarker_lite.task")
     add_test(NAME tasks_live_smoke COMMAND tasks_smoke "${MEDIAPIPE_DLL}" "${CMAKE_SOURCE_DIR}/data/models")
+  endif()
+
+  add_executable(scrfd_smoke tests/scrfd_smoke.cpp)
+  target_link_libraries(scrfd_smoke PRIVATE face-core windowscodecs ole32)
+  add_test(NAME scrfd_unit COMMAND scrfd_smoke --unit-only)
+  if(EXISTS "${ORT_DML_DLL}"
+     AND EXISTS "${CMAKE_SOURCE_DIR}/data/models/scrfd_2.5g.onnx"
+     AND EXISTS "${CMAKE_SOURCE_DIR}/data/models/scrfd_10g.onnx")
+    add_test(NAME scrfd_live_smoke COMMAND scrfd_smoke "${ORT_DML_DLL}" "${CMAKE_SOURCE_DIR}/data/models")
   endif()
 endif()
 

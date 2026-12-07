@@ -4,8 +4,9 @@ releases/
 .vs/
 .vscode/
 
-# Fetched by scripts/setup-deps.ps1
+# Fetched by scripts/setup-deps.ps1 and scripts/setup-ort-directml.ps1
 external/mediapipe/
+external/onnxruntime-dml/
 data/models/
 
 # Built separately for libobs

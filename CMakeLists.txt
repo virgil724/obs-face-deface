@@ -17,6 +17,8 @@ add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 add_library(face-core STATIC
   src/face-detector.cpp
   src/face-tracker.cpp
+  src/privacy-segmenter.cpp
+  src/hand-pose-guard.cpp
 )
 target_include_directories(face-core PUBLIC src)
 
@@ -34,6 +36,16 @@ if(BUILD_TESTING)
 
   add_executable(detector_smoke tests/detector_smoke.cpp)
   target_link_libraries(detector_smoke PRIVATE face-core)
+
+  add_executable(tasks_smoke tests/tasks_smoke.cpp)
+  target_link_libraries(tasks_smoke PRIVATE face-core)
+  add_test(NAME tasks_unit COMMAND tasks_smoke --unit-only)
+  if(EXISTS "${CMAKE_SOURCE_DIR}/data/models/selfie_multiclass_256x256.tflite"
+     AND EXISTS "${CMAKE_SOURCE_DIR}/data/models/selfie_segmenter_landscape.tflite"
+     AND EXISTS "${CMAKE_SOURCE_DIR}/data/models/hand_landmarker.task"
+     AND EXISTS "${CMAKE_SOURCE_DIR}/data/models/pose_landmarker_lite.task")
+    add_test(NAME tasks_live_smoke COMMAND tasks_smoke "${MEDIAPIPE_DLL}" "${CMAKE_SOURCE_DIR}/data/models")
+  endif()
 endif()
 
 # ---- Plugin ----

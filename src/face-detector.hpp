@@ -160,8 +160,10 @@ public:
 	// pre-transition detections are discarded. Returns the new generation id.
 	uint64_t invalidate();
 
-	// Replaces any frame still waiting when `frame_id == 0` (zero-latency mode),
-	// or queues into a small bounded FIFO when `frame_id != 0` (lookahead mode).
+	// Replaces any frame still waiting when `frame_id == 0` (zero-latency mode)
+	// or when running a sub-framerate scenario (`HeadSegmentation`, newest-frame-wins
+	// preserving `frame_id`/`capture_ns` to prevent queue backlogs), or queues into
+	// a small bounded FIFO for fast lookahead modes.
 	void submit(const uint8_t *rgba, int width, int height, uint32_t stride, uint64_t capture_ns,
 		    uint64_t generation = 0, uint64_t frame_id = 0);
 

@@ -58,6 +58,9 @@ void LookaheadRing::configure(const LookaheadConfig &config)
 		head_ = 0;
 		tail_ = 0;
 		count_ = 0;
+		min_valid_frame_id_ = next_frame_id_;
+		last_completed_frame_id_ = 0;
+		last_completed_capture_ns_ = 0;
 	}
 }
 
@@ -73,6 +76,9 @@ void LookaheadRing::clear()
 	head_ = 0;
 	tail_ = 0;
 	count_ = 0;
+	min_valid_frame_id_ = next_frame_id_;
+	last_completed_frame_id_ = 0;
+	last_completed_capture_ns_ = 0;
 }
 
 LookaheadPushResult LookaheadRing::push_frame(uint64_t capture_ns)
@@ -115,7 +121,8 @@ LookaheadPushResult LookaheadRing::push_frame(uint64_t capture_ns)
 
 bool LookaheadRing::submit_detection(uint64_t frame_id, std::vector<FaceDetection> faces)
 {
-	if (frame_id == 0 || count_ == 0 || slot_count_ == 0) {
+	if (frame_id == 0 || frame_id < min_valid_frame_id_ || frame_id >= next_frame_id_ || count_ == 0 ||
+	    slot_count_ == 0) {
 		++late_detections_;
 		return false;
 	}
@@ -126,11 +133,17 @@ bool LookaheadRing::submit_detection(uint64_t frame_id, std::vector<FaceDetectio
 		if (slot.occupied && slot.frame_id == frame_id) {
 			slot.detections = std::move(faces);
 			slot.has_detection = true;
+			if (frame_id >= last_completed_frame_id_) {
+				last_completed_frame_id_ = frame_id;
+				last_completed_capture_ns_ = slot.capture_ns;
+			}
 			return true;
 		}
 	}
 
 	++late_detections_;
+	if (config_.allow_subframerate_bracketing && frame_id > last_completed_frame_id_)
+		last_completed_frame_id_ = frame_id;
 	return false;
 }
 
@@ -170,27 +183,46 @@ LookaheadReleaseDecision LookaheadRing::pop_release()
 		out.faces = oldest.detections;
 		out.exact_face_count = static_cast<uint32_t>(oldest.detections.size());
 		out.union_frames_used = 1;
-	} else {
-		++missed_deadlines_;
 	}
 
-	if (config_.lookahead_union) {
-		// Union detections from buffered future frames (t + 1 .. t + L) that
-		// already completed inference so emerging or fast-moving faces are
-		// pre-covered before reaching frame `t`.
-		for (size_t i = 1; i < count_; ++i) {
-			const size_t future_idx = (head_ + i) % slot_count_;
-			const SlotEntry &future = slots_[future_idx];
-			if (future.occupied && future.has_detection) {
+	bool has_future_detection = false;
+	for (size_t i = 1; i < count_; ++i) {
+		const size_t future_idx = (head_ + i) % slot_count_;
+		const SlotEntry &future = slots_[future_idx];
+		if (future.occupied && future.has_detection) {
+			has_future_detection = true;
+			if (config_.lookahead_union) {
+				// Union detections from buffered future frames (t + 1 .. t + L) that
+				// already completed inference so emerging or fast-moving faces are
+				// pre-covered before reaching frame `t`.
 				out.faces.insert(out.faces.end(), future.detections.begin(), future.detections.end());
 				++out.union_frames_used;
 			}
 		}
 	}
 
-	// Strict fail-closed: even if future frames arrived, missing the exact
-	// detection for releasing frame `t` must still trigger fail-closed.
-	out.fail_closed = config_.fail_closed_on_missing && !out.exact_detection_arrived;
+	if (out.exact_detection_arrived) {
+		out.fail_closed = false;
+	} else if (config_.allow_subframerate_bracketing) {
+		const uint64_t freshness_window =
+			std::max<uint64_t>(static_cast<uint64_t>(effective_delay_frames_) + 4ULL, 8ULL);
+		const bool has_recent_completed =
+			(last_completed_frame_id_ > 0) &&
+			(last_completed_frame_id_ >= out.frame_id ||
+			 (out.frame_id - last_completed_frame_id_) <= freshness_window);
+		const bool covered_by_bracketing = has_future_detection || has_recent_completed;
+		if (!covered_by_bracketing) {
+			++missed_deadlines_;
+			out.fail_closed = config_.fail_closed_on_missing;
+		} else {
+			out.fail_closed = false;
+		}
+	} else {
+		// Strict fail-closed: even if future frames arrived, missing the exact
+		// detection for releasing frame `t` must still trigger fail-closed.
+		++missed_deadlines_;
+		out.fail_closed = config_.fail_closed_on_missing;
+	}
 
 	// Pop oldest slot. Its GPU texture remains intact until the next push_frame().
 	oldest.occupied = false;

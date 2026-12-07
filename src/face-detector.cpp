@@ -373,11 +373,14 @@ void DetectionWorker::submit(const uint8_t *rgba, int width, int height, uint32_
 			return;
 		const size_t row_bytes = static_cast<size_t>(width) * 4;
 		PendingFrame item;
-		if (frame_id == 0 && !pending_queue_.empty()) {
-			// Reuse buffer in zero-latency mode to avoid per-frame allocations.
+		const bool single_slot_latest =
+			(frame_id == 0) || (scenario_config_.mode == ScenarioMode::HeadSegmentation);
+		if (single_slot_latest && !pending_queue_.empty()) {
+			// Reuse buffer in zero-latency or sub-framerate mode (newest-frame-wins,
+			// preserving its real frame_id and capture_ns so no stale backlog builds up).
 			item.pixels = std::move(pending_queue_.back().pixels);
 			pending_queue_.clear();
-		} else if (frame_id != 0 && pending_queue_.size() >= kMaxPendingLookaheadFrames) {
+		} else if (!single_slot_latest && pending_queue_.size() >= kMaxPendingLookaheadFrames) {
 			item.pixels = std::move(pending_queue_.front().pixels);
 			pending_queue_.pop_front();
 		}

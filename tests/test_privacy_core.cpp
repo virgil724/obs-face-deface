@@ -320,6 +320,157 @@ void test_lookahead_ring_exact_match_union_and_fail_closed()
 	CHECK(ring.missed_deadlines() == 1);
 }
 
+void test_lookahead_ring_subframerate_bracketing_and_stall()
+{
+	// 1) Simulate a 60 Hz ring (100 ms / 6 frames) fed by a ~25 Hz (every 3rd frame)
+	//    sub-framerate model (e.g. HeadSegmentation ~40 ms CPU) with bracketing enabled.
+	LookaheadConfig cfg;
+	cfg.target_delay_ms = 100; // 6 frames @ 60 fps
+	cfg.fps = 60.0f;
+	cfg.frame_width = 1920;
+	cfg.frame_height = 1080;
+	cfg.bytes_per_pixel = 4;
+	cfg.lookahead_union = true;
+	cfg.fail_closed_on_missing = true;
+	cfg.allow_subframerate_bracketing = true;
+
+	LookaheadRing ring(cfg);
+	CHECK(ring.effective_delay_frames() == 6);
+	CHECK(ring.slot_count() == 7);
+
+	// Push 60 ticks (1 full second @ 60 fps). A ~25 Hz worker completes every 3rd frame
+	// (frames 1, 4, 7, 10, ...) with ~3 frames of inference+readback latency.
+	uint32_t warmup_fail_closed = 0;
+	uint32_t post_warmup_released = 0;
+	uint32_t post_warmup_fail_closed = 0;
+	uint32_t post_warmup_exact = 0;
+	uint32_t post_warmup_bracketed = 0;
+
+	for (uint64_t tick = 1; tick <= 60; ++tick) {
+		const auto pushed = ring.push_frame(tick * 16667000ULL);
+		CHECK(pushed.frame_id == tick);
+
+		// Inference finishes 3 ticks after capture for every 3rd frame (1, 4, 7, ...).
+		if (tick >= 4 && ((tick - 4) % 3 == 0)) {
+			const uint64_t finished_id = tick - 3;
+			CHECK(ring.submit_detection(finished_id, {}));
+			CHECK(ring.last_completed_frame_id() == finished_id);
+		}
+
+		const auto dec = ring.pop_release();
+		if (tick <= 6) {
+			CHECK(!dec.ready && dec.fail_closed);
+			++warmup_fail_closed;
+		} else {
+			CHECK(dec.ready);
+			++post_warmup_released;
+			if (dec.fail_closed)
+				++post_warmup_fail_closed;
+			if (dec.exact_detection_arrived)
+				++post_warmup_exact;
+			else
+				++post_warmup_bracketed;
+		}
+	}
+	CHECK(warmup_fail_closed == 6);
+	CHECK(post_warmup_released == 54);
+	CHECK(post_warmup_fail_closed == 0);
+	CHECK(post_warmup_exact > 0);
+	CHECK(post_warmup_bracketed > 0);
+	CHECK(ring.missed_deadlines() == 0);
+
+	// 2) Simulate a worker stall: keep pushing 60 Hz frames with zero new detections.
+	//    Once the bounded freshness window expires, fail_closed MUST trip to true!
+	const uint64_t last_done = ring.last_completed_frame_id();
+	const uint64_t expected_window = std::max<uint64_t>(ring.effective_delay_frames() + 4ULL, 8ULL);
+	bool tripped_fail_closed = false;
+	uint64_t first_fail_frame = 0;
+	for (uint64_t tick = 61; tick <= 95; ++tick) {
+		ring.push_frame(tick * 16667000ULL);
+		const auto dec = ring.pop_release();
+		CHECK(dec.ready);
+		if (dec.frame_id > last_done && (dec.frame_id - last_done) <= expected_window) {
+			CHECK(!dec.fail_closed);
+		} else if (dec.frame_id > last_done + expected_window) {
+			CHECK(dec.fail_closed);
+			if (!tripped_fail_closed) {
+				tripped_fail_closed = true;
+				first_fail_frame = dec.frame_id;
+			}
+		}
+	}
+	CHECK(tripped_fail_closed);
+	CHECK(first_fail_frame == last_done + expected_window + 1);
+	CHECK(ring.missed_deadlines() > 0);
+
+	// 3) After clear(), no detection has arrived yet (and pre-reset stale frame IDs
+	//    must be rejected), so post-warmup releases MUST stay fail_closed = true until
+	//    a fresh post-reset detection arrives.
+	const uint64_t pre_reset_id = ring.last_frame_id();
+	ring.clear();
+	CHECK(ring.last_completed_frame_id() == 0);
+	for (uint64_t i = 0; i < 8; ++i) {
+		ring.push_frame((100 + i) * 16667000ULL);
+		// Attempt to inject pre-reset frame_id -> must be rejected and NOT update freshness.
+		CHECK(!ring.submit_detection(pre_reset_id, {}));
+		CHECK(ring.last_completed_frame_id() == 0);
+		const auto dec = ring.pop_release();
+		CHECK(dec.fail_closed);
+	}
+
+	// 4) Strict mode (allow_subframerate_bracketing = false, default) under the exact
+	//    same 25 Hz feed MUST still fail_closed on every skipped intermediate frame.
+	LookaheadConfig strict_cfg = cfg;
+	strict_cfg.allow_subframerate_bracketing = false;
+	LookaheadRing strict_ring(strict_cfg);
+	uint32_t strict_fail_closed = 0;
+	uint32_t strict_ok = 0;
+	for (uint64_t tick = 1; tick <= 30; ++tick) {
+		strict_ring.push_frame(tick * 16667000ULL);
+		if (tick >= 4 && ((tick - 4) % 3 == 0))
+			CHECK(strict_ring.submit_detection(tick - 3, {}));
+		const auto dec = strict_ring.pop_release();
+		if (dec.ready) {
+			if (dec.exact_detection_arrived) {
+				CHECK(!dec.fail_closed);
+				++strict_ok;
+			} else {
+				CHECK(dec.fail_closed);
+				++strict_fail_closed;
+			}
+		}
+	}
+	CHECK(strict_ok > 0);
+	CHECK(strict_fail_closed > 0);
+	CHECK(strict_ring.missed_deadlines() == strict_fail_closed);
+
+	// 5) Sub-framerate mode with lookahead_union = false still works via bracketing,
+	//    and a 1-frame-late detection still increments late_detections() while updating freshness.
+	LookaheadConfig no_union_cfg = cfg;
+	no_union_cfg.lookahead_union = false;
+	LookaheadRing no_union_ring(no_union_cfg);
+	for (uint64_t tick = 1; tick <= 15; ++tick) {
+		no_union_ring.push_frame(tick * 16667000ULL);
+		if (tick >= 4 && ((tick - 4) % 3 == 0))
+			CHECK(no_union_ring.submit_detection(tick - 3, {}));
+		const auto dec = no_union_ring.pop_release();
+		if (dec.ready)
+			CHECK(!dec.fail_closed);
+	}
+	// Release frame 10 (exact) and frame 11 (bracketed by frame 10), then submit
+	// frame 11 late (already popped): late_detections() increments AND freshness updates.
+	const uint64_t late_before = no_union_ring.late_detections();
+	no_union_ring.push_frame(16 * 16667000ULL);
+	auto dec10 = no_union_ring.pop_release();
+	CHECK(dec10.ready && dec10.frame_id == 10 && dec10.exact_detection_arrived && !dec10.fail_closed);
+	no_union_ring.push_frame(17 * 16667000ULL);
+	auto dec11 = no_union_ring.pop_release();
+	CHECK(dec11.ready && dec11.frame_id == 11 && !dec11.exact_detection_arrived && !dec11.fail_closed);
+	CHECK(!no_union_ring.submit_detection(11, {}));
+	CHECK(no_union_ring.late_detections() == late_before + 1);
+	CHECK(no_union_ring.last_completed_frame_id() == 11);
+}
+
 void test_lookahead_ring_vram_clamping_and_pool()
 {
 	// 4K RGBA = 3840 * 2160 * 4 = 33,177,600 bytes (~31.64 MB/frame).
@@ -526,6 +677,7 @@ int main()
 	test_static_zones_clamping_and_packing();
 	test_static_zones_union_rasterization();
 	test_lookahead_ring_exact_match_union_and_fail_closed();
+	test_lookahead_ring_subframerate_bracketing_and_stall();
 	test_lookahead_ring_vram_clamping_and_pool();
 	test_adaptive_privacy_floors();
 	test_safety_monitor_hub();

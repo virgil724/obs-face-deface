@@ -52,6 +52,12 @@ struct LookaheadConfig {
 	// When true, if frame `t` is due for release before its exact detection has
 	// arrived, ReleaseDecision::fail_closed is asserted.
 	bool fail_closed_on_missing = true;
+
+	// When true, allows sub-framerate models (e.g. ~25 Hz HeadSegmentation on a
+	// 60 Hz canvas) to release without tripping fail_closed while a future buffered
+	// slot or a recently completed detection brackets frame `t` within a bounded
+	// freshness window. Still strictly fails closed during warmup or worker stall.
+	bool allow_subframerate_bracketing = false;
 };
 
 struct LookaheadPushResult {
@@ -126,6 +132,8 @@ public:
 	size_t estimated_vram_bytes() const { return estimated_vram_bytes_; }
 
 	uint64_t last_frame_id() const { return next_frame_id_ > 1 ? next_frame_id_ - 1 : 0; }
+	uint64_t last_completed_frame_id() const { return last_completed_frame_id_; }
+	uint64_t last_completed_capture_ns() const { return last_completed_capture_ns_; }
 	uint64_t late_detections() const { return late_detections_; }
 	uint64_t missed_deadlines() const { return missed_deadlines_; }
 
@@ -150,6 +158,9 @@ private:
 	size_t tail_ = 0;
 	size_t count_ = 0;
 	uint64_t next_frame_id_ = 1;
+	uint64_t min_valid_frame_id_ = 1;
+	uint64_t last_completed_frame_id_ = 0;
+	uint64_t last_completed_capture_ns_ = 0;
 
 	uint64_t late_detections_ = 0;
 	uint64_t missed_deadlines_ = 0;

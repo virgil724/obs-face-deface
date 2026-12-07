@@ -258,6 +258,10 @@ struct Filter {
 	uint32_t raster_mask_tex_w = 0;
 	uint32_t raster_mask_tex_h = 0;
 	FrameRasterMask latest_raster_mask;
+	FrameRasterMask last_released_raster_mask;
+	FrameRasterMask union_raster_mask;
+	std::array<uint64_t, kMaxCachedRasterMasks + 1> union_input_seqs{};
+	size_t union_input_count = 0;
 	std::deque<FrameRasterMask> lookahead_raster_masks;
 	uint64_t raster_mask_seq_counter = 0;
 	uint64_t uploaded_raster_mask_seq = 0;
@@ -1003,6 +1007,14 @@ void reset_detection_pipeline(Filter *f)
 	f->tracker.reset();
 	f->release_tracker.reset();
 	f->latest_raster_mask = {};
+	f->last_released_raster_mask = {};
+	f->union_raster_mask.frame_id = 0;
+	f->union_raster_mask.kind = RasterMaskKind::None;
+	f->union_raster_mask.width = 0;
+	f->union_raster_mask.height = 0;
+	f->union_raster_mask.data.clear();
+	f->union_raster_mask.seq = 0;
+	f->union_input_count = 0;
 	f->lookahead_raster_masks.clear();
 	f->uploaded_raster_mask_seq = 0;
 	f->last_batch_model_ready = true;
@@ -1020,7 +1032,10 @@ void reset_detection_pipeline(Filter *f)
 
 void submit_ready_stages(Filter *f, uint64_t readback_delay)
 {
-	for (StageSlot &slot : f->stages) {
+	// Iterate oldest-to-newest so frame_id submission remains strictly monotonic
+	// even if readback_delay shortens from 2 -> 1 between ticks.
+	for (size_t i = 0; i < f->stages.size(); ++i) {
+		StageSlot &slot = f->stages[(f->stage_write + i) % f->stages.size()];
 		if (!slot.pending || f->frame < slot.frame + readback_delay)
 			continue;
 		if (slot.generation == f->expected_generation && slot.surface) {
@@ -1730,12 +1745,19 @@ void filter_render(void *data, gs_effect_t *)
 	ring_cfg.max_vram_bytes = LookaheadConfig::kDefaultMaxVramBytes;
 	ring_cfg.lookahead_union = f->active_settings.lookahead_union;
 	ring_cfg.fail_closed_on_missing = true;
+	ring_cfg.allow_subframerate_bracketing =
+		(f->active_settings.scenario_mode == ScenarioMode::HeadSegmentation);
 	f->lookahead_pool->configure(ring_cfg);
 	const bool bypass = f->lookahead_pool->ring().is_bypassed();
 	if (f->was_lookahead_active != !bypass) {
 		f->was_lookahead_active = !bypass;
 		f->release_tracker.reset();
 		f->last_release_dec = {};
+		f->lookahead_raster_masks.clear();
+		f->last_released_raster_mask = {};
+		f->union_raster_mask.kind = RasterMaskKind::None;
+		f->union_raster_mask.seq = 0;
+		f->union_input_count = 0;
 	}
 	f->effective_delay_ms.store(f->lookahead_pool->ring().effective_delay_ms(), std::memory_order_relaxed);
 	f->vram_clamped.store(f->lookahead_pool->ring().vram_clamped(), std::memory_order_relaxed);
@@ -1783,8 +1805,10 @@ void filter_render(void *data, gs_effect_t *)
 	const bool new_tick = (f->last_ring_frame != f->frame);
 	if (new_tick) {
 		const uint64_t readback_delay =
-			(!bypass && f->lookahead_pool->ring().effective_delay_frames() <= 3) ? 1ULL
-											     : kReadbackDelayFrames;
+			(!bypass && (f->lookahead_pool->ring().effective_delay_frames() <= 3 ||
+				     f->active_settings.scenario_mode == ScenarioMode::HeadSegmentation))
+				? 1ULL
+				: kReadbackDelayFrames;
 		submit_ready_stages(f, readback_delay);
 
 		uint64_t stage_frame_id = 0;
@@ -1945,14 +1969,89 @@ void filter_render(void *data, gs_effect_t *)
 	const FrameRasterMask *active_raster_mask = nullptr;
 	if (expects_raster_mask) {
 		if (!bypass && f->last_release_dec.ready && !f->last_release_dec.fail_closed) {
+			const uint64_t rel_id = f->last_release_dec.frame_id;
 			while (!f->lookahead_raster_masks.empty() &&
-			       f->lookahead_raster_masks.front().frame_id < f->last_release_dec.frame_id) {
+			       f->lookahead_raster_masks.front().frame_id <= rel_id) {
+				f->last_released_raster_mask = std::move(f->lookahead_raster_masks.front());
 				f->lookahead_raster_masks.pop_front();
 			}
-			for (const FrameRasterMask &rm : f->lookahead_raster_masks) {
-				if (rm.frame_id == f->last_release_dec.frame_id) {
-					active_raster_mask = &rm;
-					break;
+
+			const FrameRasterMask *base = nullptr;
+			if (f->last_released_raster_mask.valid()) {
+				base = &f->last_released_raster_mask;
+			} else {
+				for (const FrameRasterMask &rm : f->lookahead_raster_masks) {
+					if (rm.valid()) {
+						base = &rm;
+						break;
+					}
+				}
+			}
+
+			if (base) {
+				if (f->active_settings.lookahead_union && base->kind == RasterMaskKind::ObscureMask) {
+					std::array<const FrameRasterMask *, kMaxCachedRasterMasks + 1> contrib{};
+					size_t contrib_count = 0;
+					if (f->last_released_raster_mask.valid() &&
+					    f->last_released_raster_mask.width == base->width &&
+					    f->last_released_raster_mask.height == base->height &&
+					    f->last_released_raster_mask.kind == base->kind) {
+						contrib[contrib_count++] = &f->last_released_raster_mask;
+					}
+					for (const FrameRasterMask &rm : f->lookahead_raster_masks) {
+						if (contrib_count >= contrib.size())
+							break;
+						if (rm.valid() && rm.width == base->width &&
+						    rm.height == base->height && rm.kind == base->kind) {
+							contrib[contrib_count++] = &rm;
+						}
+					}
+
+					if (contrib_count == 1) {
+						active_raster_mask = contrib[0];
+					} else if (contrib_count > 1) {
+						bool inputs_unchanged =
+							f->union_raster_mask.valid() &&
+							f->union_input_count == contrib_count &&
+							f->union_raster_mask.width == base->width &&
+							f->union_raster_mask.height == base->height &&
+							f->union_raster_mask.kind == base->kind;
+						if (inputs_unchanged) {
+							for (size_t m = 0; m < contrib_count; ++m) {
+								if (f->union_input_seqs[m] != contrib[m]->seq) {
+									inputs_unchanged = false;
+									break;
+								}
+							}
+						}
+
+						if (!inputs_unchanged) {
+							const size_t pixel_count = static_cast<size_t>(base->width) *
+										   static_cast<size_t>(base->height);
+							f->union_raster_mask.frame_id = rel_id;
+							f->union_raster_mask.kind = base->kind;
+							f->union_raster_mask.width = base->width;
+							f->union_raster_mask.height = base->height;
+							f->union_raster_mask.data.resize(pixel_count);
+							std::memcpy(f->union_raster_mask.data.data(),
+								    contrib[0]->data.data(), pixel_count);
+							uint8_t *dst = f->union_raster_mask.data.data();
+							for (size_t m = 1; m < contrib_count; ++m) {
+								const uint8_t *src = contrib[m]->data.data();
+								for (size_t i = 0; i < pixel_count; ++i) {
+									if (src[i] > dst[i])
+										dst[i] = src[i];
+								}
+							}
+							for (size_t m = 0; m < contrib_count; ++m)
+								f->union_input_seqs[m] = contrib[m]->seq;
+							f->union_input_count = contrib_count;
+							f->union_raster_mask.seq = ++f->raster_mask_seq_counter;
+						}
+						active_raster_mask = &f->union_raster_mask;
+					}
+				} else {
+					active_raster_mask = base;
 				}
 			}
 		}
@@ -1961,9 +2060,11 @@ void filter_render(void *data, gs_effect_t *)
 	}
 
 	const uint64_t last_capture_ns = f->tracker.last_capture_ns();
-	const bool detection_stale = last_capture_ns == 0 || now_ns - last_capture_ns > kStaleDetectionNs;
+	const bool detection_stale =
+		last_capture_ns == 0 || (now_ns > last_capture_ns && now_ns - last_capture_ns > kStaleDetectionNs);
 	const bool motion_tripped = f->tripwire.is_latched();
-	const bool raster_missing = expects_raster_mask && (!active_raster_mask || !active_raster_mask->valid());
+	const bool raster_missing =
+		expects_raster_mask && (detection_stale || !active_raster_mask || !active_raster_mask->valid());
 	const bool face_box_mode = !expects_raster_mask;
 	// The tracker keeps lost faces for the hold time, so `mask_faces` empties only after it.
 	// Missing/failed scenario models ALWAYS fail closed (never fail open).

@@ -110,6 +110,17 @@ void test_motion_tripwire_trip_and_hysteresis()
 	r = tw.update(mild.data(), 640, 360, 0, 4);
 	CHECK(!r.latched);
 	CHECK(r.stable_frames == 0);
+
+	// When full-frame tripwire blackout is disabled, diff is still computed for
+	// velocity braking without ever tripping or latching blackout.
+	MotionTripwireConfig disabled_cfg = cfg;
+	disabled_cfg.enabled = false;
+	MotionTripwire passive(disabled_cfg);
+	auto pr = passive.update(dark.data(), 640, 360, 0, 4);
+	CHECK(!pr.tripped_this_frame && !pr.latched && pr.diff < 1e-5f);
+	pr = passive.update(bright.data(), 640, 360, 0, 4);
+	CHECK(!pr.tripped_this_frame && !pr.latched);
+	CHECK(pr.diff > 0.5f && passive.last_diff() > 0.5f);
 }
 
 void test_motion_tripwire_formats_edge_cases_and_speed()

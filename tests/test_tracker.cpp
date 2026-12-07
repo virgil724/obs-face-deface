@@ -526,6 +526,278 @@ void crowd_mode_tightens_expansion_and_matching()
 	CHECK(c_faces[0].width < n_faces[0].width);
 }
 
+void coast_constant_velocity_two_seconds_with_bounded_size()
+{
+	FaceTracker tracker;
+	CHECK(tracker.coast_ms() == 0);
+	CHECK(std::abs(tracker.coast_damping() - 0.25f) < 1e-5f);
+	tracker.set_hold_ms(500);
+	tracker.set_coast_ms(2000);
+	tracker.set_coast_damping(0.0f);
+	CHECK(tracker.coast_ms() == 2000);
+	CHECK(std::abs(tracker.coast_damping()) < 1e-5f);
+
+	const float size = 0.10f;
+	const float vx = 0.22f;
+	const float vy = 0.04f;
+	uint64_t t_ms = 1000;
+	float x = 0.10f;
+	float y = 0.40f;
+	for (int i = 0; i < 20; i++) {
+		tracker.update(batch(t_ms, {face(x, y, size)}));
+		t_ms += 33;
+		x += vx * 0.033f;
+		y += vy * 0.033f;
+	}
+	const uint64_t last_ms = t_ms - 33;
+	const TrackedFace at_last = tracker.predict(last_ms * kMs)[0];
+
+	// Face is lost behind an obstacle.
+	tracker.update(batch(last_ms + 33, {}));
+
+	// Glides smoothly along v * t for the full 2.0 s even though hold_ms is only 500 ms.
+	const auto p500 = tracker.predict((last_ms + 500) * kMs);
+	const auto p1000 = tracker.predict((last_ms + 1000) * kMs);
+	const auto p1500 = tracker.predict((last_ms + 1500) * kMs);
+	const auto p2000 = tracker.predict((last_ms + 2000) * kMs);
+	CHECK(p500.size() == 1 && p1000.size() == 1 && p1500.size() == 1 && p2000.size() == 1);
+
+	const float dx500 = p500[0].cx - at_last.cx;
+	const float dx1000 = p1000[0].cx - at_last.cx;
+	const float dx1500 = p1500[0].cx - at_last.cx;
+	const float dx2000 = p2000[0].cx - at_last.cx;
+	CHECK(std::abs(dx500 - vx * 0.5f) < 0.02f);
+	CHECK(std::abs(dx1000 - vx * 1.0f) < 0.03f);
+	CHECK(std::abs(dx1500 - vx * 1.5f) < 0.04f);
+	CHECK(std::abs(dx2000 - vx * 2.0f) < 0.05f);
+	CHECK(std::abs((p2000[0].cy - at_last.cy) - vy * 2.0f) < 0.02f);
+
+	// Anti-explosion guarantee: box width/height stay strictly bounded to short-term
+	// vel_expand (<= +60%) * hold_expand (<= +35%) and do NOT grow across coast time.
+	const float max_box = size * 1.60f * 1.35f + 1e-3f;
+	CHECK(p500[0].width <= max_box && p500[0].height <= max_box);
+	CHECK(p2000[0].width <= max_box && p2000[0].height <= max_box);
+	CHECK(std::abs(p2000[0].width - p1000[0].width) < 1e-4f);
+	CHECK(std::abs(p2000[0].height - p1000[0].height) < 1e-4f);
+
+	// Expires cleanly after max(hold_ms, coast_ms) = 2000 ms.
+	CHECK(tracker.predict((last_ms + 2001) * kMs).empty());
+}
+
+void coast_damping_curves_and_ordering()
+{
+	auto run_coast = [](uint32_t coast_ms, float damping, float &out_d1000, float &out_d2000) {
+		FaceTracker tracker;
+		tracker.set_hold_ms(2200);
+		tracker.set_coast_ms(coast_ms);
+		tracker.set_coast_damping(damping);
+
+		const float size = 0.10f;
+		const float vx = 0.25f;
+		uint64_t t_ms = 1000;
+		float x = 0.10f;
+		for (int i = 0; i < 20; i++) {
+			tracker.update(batch(t_ms, {face(x, 0.5f, size)}));
+			t_ms += 33;
+			x += vx * 0.033f;
+		}
+		const uint64_t last_ms = t_ms - 33;
+		const float base_x = tracker.predict(last_ms * kMs)[0].cx;
+		tracker.update(batch(last_ms + 33, {}));
+		const auto p1000 = tracker.predict((last_ms + 1000) * kMs);
+		const auto p2000 = tracker.predict((last_ms + 2000) * kMs);
+		CHECK(p1000.size() == 1 && p2000.size() == 1);
+		out_d1000 = p1000[0].cx - base_x;
+		out_d2000 = p2000[0].cx - base_x;
+	};
+
+	float freeze_1s = 0.0f, freeze_2s = 0.0f;
+	float undamped_1s = 0.0f, undamped_2s = 0.0f;
+	float mild_1s = 0.0f, mild_2s = 0.0f;
+	float strong_1s = 0.0f, strong_2s = 0.0f;
+
+	run_coast(0, 0.25f, freeze_1s, freeze_2s);
+	run_coast(2000, 0.0f, undamped_1s, undamped_2s);
+	run_coast(2000, 0.25f, mild_1s, mild_2s);
+	run_coast(2000, 0.80f, strong_1s, strong_2s);
+
+	// Both damped curves glide much farther than the 120ms freeze, slow smoothly,
+	// and travel strictly less distance than undamped coasting.
+	CHECK(strong_2s > freeze_2s * 2.5f);
+	CHECK(mild_2s > strong_2s + 0.08f);
+	CHECK(undamped_2s > mild_2s + 0.12f);
+
+	// Deceleration check: second 1.0s covers strictly less distance than first 1.0s.
+	CHECK((mild_2s - mild_1s) > 0.0f && (mild_2s - mild_1s) < mild_1s);
+	CHECK((strong_2s - strong_1s) > 0.0f && (strong_2s - strong_1s) < strong_1s * 0.25f);
+}
+
+void coast_offscreen_auto_cull()
+{
+	FaceTracker tracker;
+	tracker.set_hold_ms(500);
+	tracker.set_coast_ms(3000);
+	tracker.set_coast_damping(0.0f);
+
+	const float size = 0.10f;
+	const float vx = 0.50f;
+	uint64_t t_ms = 1000;
+	float x = 0.45f;
+	for (int i = 0; i < 15; i++) {
+		tracker.update(batch(t_ms, {face(x, 0.5f, size)}));
+		t_ms += 33;
+		x += vx * 0.033f;
+	}
+	const uint64_t last_ms = t_ms - 33;
+	tracker.update(batch(last_ms + 33, {}));
+
+	// Still on screen shortly after disappearing (~0.68 + 0.25 = 0.93).
+	CHECK(tracker.predict((last_ms + 500) * kMs).size() == 1);
+
+	// Completely exits the right edge well before 3000 ms expires and is pruned immediately.
+	CHECK(tracker.predict((last_ms + 1300) * kMs).empty());
+	// Stays pruned on subsequent queries.
+	CHECK(tracker.predict((last_ms + 1400) * kMs).empty());
+}
+
+void coast_single_hit_noise_guard()
+{
+	FaceTracker tracker;
+	tracker.set_hold_ms(500);
+	tracker.set_coast_ms(2000);
+	tracker.set_coast_damping(0.0f);
+
+	// Single-frame detection (hit_count == 1), immediately lost.
+	tracker.update(batch(1000, {face(0.5f, 0.5f, 0.12f)}));
+	tracker.update(batch(1033, {}));
+
+	const auto p300 = tracker.predict(1300 * kMs);
+	const auto p1200 = tracker.predict(2200 * kMs);
+	CHECK(p300.size() == 1);
+	CHECK(p1200.size() == 1);
+	// Never shoots off during coast.
+	CHECK(std::abs(p300[0].cx - 0.5f) < 1e-5f);
+	CHECK(std::abs(p300[0].cy - 0.5f) < 1e-5f);
+	CHECK(std::abs(p1200[0].cx - 0.5f) < 1e-5f);
+	CHECK(std::abs(p1200[0].cy - 0.5f) < 1e-5f);
+	CHECK(p1200[0].width <= 0.12f * 1.35f + 1e-4f);
+}
+
+void coast_reacquires_pedestrian_behind_obstacle()
+{
+	FaceTracker tracker;
+	tracker.set_hold_ms(500);
+	tracker.set_coast_ms(2000);
+	tracker.set_coast_damping(0.25f);
+
+	const float size = 0.12f;
+	const float vx = 0.24f;
+	const float vy = 0.03f;
+	uint64_t t_ms = 1000;
+	float x = 0.15f;
+	float y = 0.45f;
+	for (int i = 0; i < 20; i++) {
+		tracker.update(batch(t_ms, {face(x, y, size)}));
+		t_ms += 33;
+		x += vx * 0.033f;
+		y += vy * 0.033f;
+	}
+	const uint64_t last_ms = t_ms - 33;
+
+	// Pedestrian walks behind a pole for 1.2 s while coasting.
+	tracker.update(batch(last_ms + 33, {}));
+	const auto coasted = tracker.predict((last_ms + 1200) * kMs);
+	CHECK(coasted.size() == 1);
+	const float reemerge_x = coasted[0].cx + 0.015f;
+	const float reemerge_y = coasted[0].cy - 0.005f;
+
+	// Pedestrian re-emerges near the coasted position at +1.2 s.
+	const uint64_t reemerge_ms = last_ms + 1200;
+	tracker.update(batch(reemerge_ms, {face(reemerge_x, reemerge_y, size)}));
+
+	// Must re-lock onto the single existing track rather than spawning a duplicate.
+	const auto at_relock = tracker.predict(reemerge_ms * kMs);
+	CHECK(at_relock.size() == 1);
+	CHECK(std::abs(at_relock[0].cx - reemerge_x) < 0.01f);
+	CHECK(std::abs(at_relock[0].cy - reemerge_y) < 0.01f);
+
+	// Post-reacquisition velocity continues smoothly forward without a velocity spike or blob.
+	const auto ahead = tracker.predict((reemerge_ms + 100) * kMs);
+	CHECK(ahead.size() == 1);
+	const float step_100ms = ahead[0].cx - at_relock[0].cx;
+	CHECK(step_100ms > 0.005f && step_100ms < 0.04f);
+	CHECK(ahead[0].width <= size * 1.60f + 1e-3f);
+}
+
+void dampen_unmatched_velocities_brakes_only_unmatched_tracks()
+{
+	FaceTracker braked;
+	FaceTracker control;
+	braked.set_hold_ms(500);
+	braked.set_coast_ms(2000);
+	braked.set_coast_damping(0.0f);
+	control.set_hold_ms(500);
+	control.set_coast_ms(2000);
+	control.set_coast_damping(0.0f);
+
+	const float size = 0.10f;
+	const float vx = 0.25f;
+	uint64_t t_ms = 1000;
+	float x = 0.10f;
+	for (int i = 0; i < 18; i++) {
+		const DetectionBatch b = batch(t_ms, {face(x, 0.25f, size), face(x, 0.75f, size)});
+		braked.update(b);
+		control.update(b);
+		t_ms += 33;
+		x += vx * 0.033f;
+	}
+
+	// Next batch: top face (y=0.25) is lost (unmatched), bottom face (y=0.75) stays matched.
+	const DetectionBatch partial = batch(t_ms, {face(x, 0.75f, size)});
+	braked.update(partial);
+	control.update(partial);
+
+	const auto base_b = braked.predict(t_ms * kMs);
+	const auto base_c = control.predict(t_ms * kMs);
+	CHECK(base_b.size() == 2 && base_c.size() == 2);
+	const float top_base_x = base_b[0].cx;
+	const float bot_base_x = base_b[1].cx;
+
+	// Brake unmatched tracks on `braked` to 25% velocity (simulating global camera whip-pan).
+	braked.dampen_unmatched_velocities(0.25f);
+
+	// 1.0 s later for unmatched top face: braked moved ~25% as far as control.
+	const auto later_b = braked.predict((t_ms + 1000) * kMs);
+	const auto later_c = control.predict((t_ms + 1000) * kMs);
+	CHECK(later_b.size() == 2 && later_c.size() == 2);
+	const float top_disp_braked = later_b[0].cx - top_base_x;
+	const float top_disp_control = later_c[0].cx - top_base_x;
+	CHECK(top_disp_control > 0.18f);
+	CHECK(top_disp_braked > 0.02f);
+	CHECK(top_disp_braked < top_disp_control * 0.35f);
+
+	// Matched bottom face was NOT braked (identical forward prediction to control).
+	const float bot_disp_braked = later_b[1].cx - bot_base_x;
+	const float bot_disp_control = later_c[1].cx - bot_base_x;
+	CHECK(std::abs(bot_disp_braked - bot_disp_control) < 1e-4f);
+}
+
+void coast_defaults_and_clamping_backwards_compatible()
+{
+	FaceTracker tracker;
+	// Raw FaceTracker defaults to coast_ms == 0 so legacy behavior is unchanged.
+	CHECK(tracker.coast_ms() == 0);
+	CHECK(std::abs(tracker.coast_damping() - 0.25f) < 1e-5f);
+
+	// Damping setter clamps out-of-range and NaN values safely.
+	tracker.set_coast_damping(-0.5f);
+	CHECK(tracker.coast_damping() == 0.0f);
+	tracker.set_coast_damping(2.5f);
+	CHECK(tracker.coast_damping() == 1.0f);
+	tracker.set_coast_damping(std::nanf(""));
+	CHECK(std::abs(tracker.coast_damping() - 0.25f) < 1e-5f);
+}
+
 } // namespace
 
 int main()
@@ -548,6 +820,13 @@ int main()
 	video_seek_and_whip_pan_never_explode_mask();
 	normal_fast_head_movement_tracks_smoothly();
 	crowd_mode_tightens_expansion_and_matching();
+	coast_constant_velocity_two_seconds_with_bounded_size();
+	coast_damping_curves_and_ordering();
+	coast_offscreen_auto_cull();
+	coast_single_hit_noise_guard();
+	coast_reacquires_pedestrian_behind_obstacle();
+	dampen_unmatched_velocities_brakes_only_unmatched_tracks();
+	coast_defaults_and_clamping_backwards_compatible();
 	std::printf("all tracker tests passed\n");
 	return 0;
 }

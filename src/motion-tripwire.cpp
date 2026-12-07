@@ -112,8 +112,6 @@ MotionTripwireResult MotionTripwire::update(const uint8_t *pixels, int width, in
 	if (!config_.enabled) {
 		latched_ = false;
 		stable_frames_ = 0;
-		last_diff_ = 0.0f;
-		return result;
 	}
 
 	if (!pixels || width <= 0 || height <= 0 || (channels != 3 && channels != 4)) {
@@ -154,6 +152,10 @@ MotionTripwireResult MotionTripwire::update(const uint8_t *pixels, int width, in
 
 	const float diff = static_cast<float>(sad) / (255.0f * static_cast<float>(kGridSize));
 	last_diff_ = diff;
+	result.diff = diff;
+
+	if (!config_.enabled)
+		return result;
 
 	const bool tripped = diff >= config_.threshold;
 	if (tripped) {

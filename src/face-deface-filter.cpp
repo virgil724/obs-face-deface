@@ -190,6 +190,8 @@ struct FilterSettings {
 	float min_confidence = 0.5f;
 	uint64_t interval_ns = 0;
 	uint32_t hold_ms = 500;
+	uint32_t coast_ms = 1500;
+	float coast_damping = 0.25f;
 	float sticker_offset_x = 0.0f;
 	float sticker_offset_y = 0.0f;
 	bool sticker_rotate = true;
@@ -1089,9 +1091,18 @@ void submit_ready_stages(Filter *f, uint64_t readback_delay)
 			uint8_t *data = nullptr;
 			uint32_t stride = 0;
 			if (gs_stagesurface_map(slot.surface, &data, &stride)) {
-				// Evaluate motion-spike tripwire directly on the staged 640px frame (<0.01 ms).
-				f->tripwire.update(data, static_cast<int>(f->stage_width),
-						   static_cast<int>(f->stage_height), stride, 4);
+				// Evaluate motion-spike tripwire directly on the staged frame (<0.01 ms).
+				const MotionTripwireResult tw = f->tripwire.update(data, static_cast<int>(f->stage_width),
+										   static_cast<int>(f->stage_height), stride, 4);
+				// Global camera-pan velocity brake: if the whole frame shifts sharply (whip-pan
+				// or scene cut), brake unmatched coasting vectors immediately instead of letting
+				// old masks glide backward across the scene.
+				constexpr float kCameraPanBrakeDiffThreshold = 0.14f;
+				constexpr float kCameraPanVelocityBrakeFactor = 0.25f;
+				if (tw.tripped_this_frame || tw.diff >= kCameraPanBrakeDiffThreshold) {
+					f->tracker.dampen_unmatched_velocities(kCameraPanVelocityBrakeFactor);
+					f->release_tracker.dampen_unmatched_velocities(kCameraPanVelocityBrakeFactor);
+				}
 				f->worker->submit(data, static_cast<int>(f->stage_width),
 						  static_cast<int>(f->stage_height), stride, slot.capture_ns,
 						  slot.generation, slot.frame_id);
@@ -1465,7 +1476,10 @@ void filter_update(void *data, obs_data_t *settings)
 	next.backing_mask = obs_data_get_bool(settings, "backing_mask");
 	next.min_confidence = static_cast<float>(obs_data_get_int(settings, "confidence")) / 100.0f;
 	next.interval_ns = static_cast<uint64_t>(obs_data_get_int(settings, "detection_interval")) * 1000000ULL;
-	next.hold_ms = static_cast<uint32_t>(obs_data_get_int(settings, "hold_ms"));
+	next.hold_ms = static_cast<uint32_t>(std::clamp<long long>(obs_data_get_int(settings, "hold_ms"), 0, 5000));
+	next.coast_ms = static_cast<uint32_t>(std::clamp<long long>(obs_data_get_int(settings, "coast_ms"), 0, 5000));
+	next.coast_damping =
+		std::clamp(static_cast<float>(obs_data_get_int(settings, "coast_damping")) / 100.0f, 0.0f, 1.0f);
 	next.sticker_offset_x = static_cast<float>(obs_data_get_int(settings, "sticker_offset_x")) / 100.0f;
 	next.sticker_offset_y = static_cast<float>(obs_data_get_int(settings, "sticker_offset_y")) / 100.0f;
 	next.sticker_rotate = obs_data_get_bool(settings, "sticker_rotate");
@@ -1514,6 +1528,10 @@ void filter_update(void *data, obs_data_t *settings)
 
 	f->tracker.set_hold_ms(next.hold_ms);
 	f->release_tracker.set_hold_ms(next.hold_ms);
+	f->tracker.set_coast_ms(next.coast_ms);
+	f->release_tracker.set_coast_ms(next.coast_ms);
+	f->tracker.set_coast_damping(next.coast_damping);
+	f->release_tracker.set_coast_damping(next.coast_damping);
 	const bool enable_crowd = (next.scenario_mode == ScenarioMode::OutdoorIrl) || next.crowd_tracker_mode;
 	f->tracker.set_crowd_mode(enable_crowd);
 	f->release_tracker.set_crowd_mode(enable_crowd);
@@ -2346,7 +2364,10 @@ bool scenario_mode_modified(void *priv, obs_properties_t *props, obs_property_t 
 	obs_property_set_visible(obs_properties_get(props, "invert"), !(is_handcam && keep_hands));
 	obs_property_set_visible(obs_properties_get(props, "model"), uses_blazeface);
 	obs_property_set_visible(obs_properties_get(props, "confidence"), uses_blazeface || is_outdoor_irl);
+	const bool coast_enabled = obs_data_get_int(settings, "coast_ms") > 0;
 	obs_property_set_visible(obs_properties_get(props, "hold_ms"), uses_face_boxes);
+	obs_property_set_visible(obs_properties_get(props, "coast_ms"), uses_face_boxes);
+	obs_property_set_visible(obs_properties_get(props, "coast_damping"), uses_face_boxes && coast_enabled);
 	obs_property_set_visible(obs_properties_get(props, "crowd_tracker_mode"), is_face);
 	obs_property_set_visible(obs_properties_get(props, "cover_no_face"), uses_face_boxes);
 	return true;
@@ -2688,8 +2709,17 @@ obs_properties_t *filter_properties(void *data)
 								  obs_module_text("DetectionInterval"), 0, 200, 1),
 				    " ms");
 	obs_property_int_set_suffix(obs_properties_add_int_slider(detection, "hold_ms", obs_module_text("HoldTime"), 0,
-								  3000, 50),
+								  5000, 50),
 				    " ms");
+	obs_property_t *coast_prop = obs_properties_add_int_slider(detection, "coast_ms", obs_module_text("CoastTime"),
+								   0, 5000, 100);
+	obs_property_int_set_suffix(coast_prop, " ms");
+	obs_property_set_long_description(coast_prop, obs_module_text("CoastTime.Help"));
+	obs_property_set_modified_callback2(coast_prop, scenario_mode_modified, f);
+	obs_property_t *coast_damp_prop = obs_properties_add_int_slider(
+		detection, "coast_damping", obs_module_text("CoastDamping"), 0, 100, 5);
+	obs_property_int_set_suffix(coast_damp_prop, " %");
+	obs_property_set_long_description(coast_damp_prop, obs_module_text("CoastDamping.Help"));
 	obs_property_set_long_description(
 		obs_properties_add_bool(detection, "crowd_tracker_mode", obs_module_text("CrowdTrackerMode")),
 		obs_module_text("CrowdTrackerMode.Help"));
@@ -2807,6 +2837,8 @@ void filter_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "confidence", 50);
 	obs_data_set_default_int(settings, "detection_interval", 0);
 	obs_data_set_default_int(settings, "hold_ms", 500);
+	obs_data_set_default_int(settings, "coast_ms", 1500);
+	obs_data_set_default_int(settings, "coast_damping", 25);
 	obs_data_set_default_bool(settings, "fail_closed", true);
 	obs_data_set_default_bool(settings, "cover_no_face", false);
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numbers>
 
 namespace {
@@ -27,6 +28,9 @@ constexpr float kMinFaceSize = 1e-4f;
 // turning or moving person does not slip out of a frozen circle.
 constexpr float kMaxHoldExpansion = 0.35f;
 constexpr uint64_t kHoldExpandDurationNs = 500000000ULL;
+constexpr float kMaxCoastDisplacement = 1.5f;
+constexpr float kCoastDampingRateScale = 2.5f;
+constexpr float kOffScreenCoastMargin = 0.05f;
 
 struct TrackerBounds {
 	float match_distance;         // Max center distance in units of the larger face size.
@@ -72,6 +76,30 @@ float bounded_displacement(float velocity, float dt, float track_size, const Tra
 	return std::clamp(velocity * dt, -max_disp, max_disp);
 }
 
+struct CoastDisplacement {
+	float dx;
+	float dy;
+};
+
+CoastDisplacement compute_coast_displacement(float vx, float vy, uint64_t age_ns, uint64_t coast_ns, float damping,
+					     float track_size, uint32_t hit_count, const TrackerBounds &bounds)
+{
+	if (coast_ns > kMaxPredictionNs && age_ns > kMaxPredictionNs && hit_count >= 2) {
+		const float t_coast = static_cast<float>(std::min(age_ns, coast_ns)) * 1e-9f;
+		const float k = std::clamp(damping, 0.0f, 1.0f) * kCoastDampingRateScale;
+		const float eff_t = (k < 1e-3f) ? t_coast : (1.0f - std::exp(-k * t_coast)) / k;
+		return {
+			std::clamp(vx * eff_t, -kMaxCoastDisplacement, kMaxCoastDisplacement),
+			std::clamp(vy * eff_t, -kMaxCoastDisplacement, kMaxCoastDisplacement),
+		};
+	}
+	const float dt = static_cast<float>(std::min(age_ns, kMaxPredictionNs)) * 1e-9f;
+	return {
+		bounded_displacement(vx, dt, track_size, bounds),
+		bounded_displacement(vy, dt, track_size, bounds),
+	};
+}
+
 float wrap_angle(float angle)
 {
 	const float pi = std::numbers::pi_v<float>;
@@ -83,6 +111,17 @@ float wrap_angle(float angle)
 }
 
 } // namespace
+
+void FaceTracker::dampen_unmatched_velocities(float factor)
+{
+	const float clamped = std::isfinite(factor) ? std::clamp(factor, 0.0f, 1.0f) : 0.0f;
+	for (Track &track : tracks_) {
+		if (!track.matched) {
+			track.vx *= clamped;
+			track.vy *= clamped;
+		}
+	}
+}
 
 void FaceTracker::reset()
 {
@@ -98,6 +137,8 @@ void FaceTracker::update(const DetectionBatch &batch)
 	last_capture_ns_ = batch.capture_ns;
 
 	const TrackerBounds &bounds = active_bounds(crowd_mode_.load(std::memory_order_relaxed));
+	const uint64_t coast_ns = coast_ns_.load(std::memory_order_relaxed);
+	const float coast_damping = coast_damping_.load(std::memory_order_relaxed);
 
 	for (Track &track : tracks_)
 		track.matched = false;
@@ -117,7 +158,15 @@ void FaceTracker::update(const DetectionBatch &batch)
 		const float track_size = std::max(std::max(track.width, track.height), kMinFaceSize);
 		float pred_x = track.cx;
 		float pred_y = track.cy;
-		if (dt <= kMaxVelocityDtSeconds) {
+		const bool use_coast_pred = coast_ns > kMaxPredictionNs && age_ns > kMaxPredictionNs &&
+					    age_ns <= coast_ns && track.hit_count >= 2;
+		if (use_coast_pred) {
+			const CoastDisplacement disp = compute_coast_displacement(
+				track.vx, track.vy, age_ns, coast_ns, coast_damping, track_size, track.hit_count,
+				bounds);
+			pred_x += disp.dx;
+			pred_y += disp.dy;
+		} else if (dt <= kMaxVelocityDtSeconds) {
 			const float pred_dt = static_cast<float>(std::min(age_ns, kMaxPredictionNs)) * 1e-9f;
 			pred_x += bounded_displacement(track.vx, pred_dt, track_size, bounds);
 			pred_y += bounded_displacement(track.vy, pred_dt, track_size, bounds);
@@ -155,7 +204,15 @@ void FaceTracker::update(const DetectionBatch &batch)
 
 		float predicted_x = track.cx;
 		float predicted_y = track.cy;
-		if (dt <= kMaxVelocityDtSeconds) {
+		const bool reacquired_from_coast = coast_ns > kMaxPredictionNs && age_ns > kMaxPredictionNs &&
+						   age_ns <= coast_ns && track.hit_count >= 2;
+		if (reacquired_from_coast) {
+			const CoastDisplacement disp = compute_coast_displacement(
+				track.vx, track.vy, age_ns, coast_ns, coast_damping, track_size, track.hit_count,
+				bounds);
+			predicted_x += disp.dx;
+			predicted_y += disp.dy;
+		} else if (dt <= kMaxVelocityDtSeconds) {
 			const float pred_dt = static_cast<float>(std::min(age_ns, kMaxPredictionNs)) * 1e-9f;
 			predicted_x += bounded_displacement(track.vx, pred_dt, track_size, bounds);
 			predicted_y += bounded_displacement(track.vy, pred_dt, track_size, bounds);
@@ -165,9 +222,21 @@ void FaceTracker::update(const DetectionBatch &batch)
 		track.cy = predicted_y + position_gain * (face.cy - predicted_y);
 
 		if (dt > kMaxVelocityDtSeconds) {
-			// Large gap (seek or stall): drop stale pre-gap velocity.
-			track.vx = 0.0f;
-			track.vy = 0.0f;
+			if (reacquired_from_coast) {
+				// Re-locked along a coasted trajectory: smoothly blend decayed coast
+				// velocity with average occlusion-gap velocity instead of spiking or zeroing.
+				const float k = std::clamp(coast_damping, 0.0f, 1.0f) * kCoastDampingRateScale;
+				const float residual_decay = std::exp(-k * dt);
+				const float max_vel = max_velocity_for_size(ref_size, bounds);
+				const float avg_vx = std::clamp((face.cx - track.measured_x) / dt, -max_vel, max_vel);
+				const float avg_vy = std::clamp((face.cy - track.measured_y) / dt, -max_vel, max_vel);
+				track.vx = 0.5f * (track.vx * residual_decay) + 0.5f * avg_vx;
+				track.vy = 0.5f * (track.vy * residual_decay) + 0.5f * avg_vy;
+			} else {
+				// Large gap (seek or stall): drop stale pre-gap velocity.
+				track.vx = 0.0f;
+				track.vy = 0.0f;
+			}
 		} else if (dt >= kMinVelocityDtSeconds) {
 			const float raw_dx = face.cx - track.measured_x;
 			const float raw_dy = face.cy - track.measured_y;
@@ -207,6 +276,8 @@ void FaceTracker::update(const DetectionBatch &batch)
 		const float risk_gain = clamped_risk > track.profile_risk ? kProfileRiskGainGrow : kProfileRiskGainShrink;
 		track.profile_risk += risk_gain * (clamped_risk - track.profile_risk);
 		track.updated_ns = batch.capture_ns;
+		if (track.hit_count < std::numeric_limits<uint32_t>::max())
+			++track.hit_count;
 	}
 
 	for (size_t f = 0; f < batch.faces.size(); f++) {
@@ -215,24 +286,27 @@ void FaceTracker::update(const DetectionBatch &batch)
 		const FaceDetection &face = batch.faces[f];
 		tracks_.push_back({face.cx, face.cy, face.width, face.height, face.angle,
 				   std::clamp(face.profile_risk, 0.0f, 1.0f), 0.0f, 0.0f, face.cx, face.cy,
-				   batch.capture_ns, true});
+				   batch.capture_ns, true, 1u});
 	}
 }
 
 const std::vector<TrackedFace> &FaceTracker::predict(uint64_t now_ns)
 {
 	const uint64_t hold_ns = hold_ns_.load(std::memory_order_relaxed);
+	const uint64_t coast_ns = coast_ns_.load(std::memory_order_relaxed);
+	const uint64_t retention_ns = std::max(hold_ns, coast_ns);
+	const float coast_damping = coast_damping_.load(std::memory_order_relaxed);
 	const TrackerBounds &bounds = active_bounds(crowd_mode_.load(std::memory_order_relaxed));
-	tracks_.erase(std::remove_if(tracks_.begin(), tracks_.end(),
-				     [&](const Track &track) {
-					     return now_ns > track.updated_ns && now_ns - track.updated_ns > hold_ns;
-				     }),
-		      tracks_.end());
 
 	predicted_.clear();
-	for (const Track &track : tracks_) {
+	size_t write_idx = 0;
+	for (size_t i = 0; i < tracks_.size(); ++i) {
+		const Track &track = tracks_[i];
 		const uint64_t age_ns = now_ns > track.updated_ns ? now_ns - track.updated_ns : 0;
-		const float dt = static_cast<float>(std::min(age_ns, kMaxPredictionNs)) * 1e-9f;
+		if (age_ns > retention_ns)
+			continue;
+
+		const float dt_vel = static_cast<float>(std::min(age_ns, kMaxPredictionNs)) * 1e-9f;
 		const float track_size = std::max(std::max(track.width, track.height), kMinFaceSize);
 		float hold_expand = 1.0f;
 		if (hold_ns > 0 && age_ns > 0) {
@@ -248,18 +322,40 @@ const std::vector<TrackedFace> &FaceTracker::predict(uint64_t now_ns)
 				hold_expand = 1.0f + kMaxHoldExpansion * t;
 			}
 		}
-		// Bound both extrapolation distance and velocity-based mask growth so camera
-		// whip-pans, seeks, or crowded scenes never explode a track into a giant blob.
-		const float disp_x = bounded_displacement(track.vx, dt, track_size, bounds);
-		const float disp_y = bounded_displacement(track.vy, dt, track_size, bounds);
+
+		// Velocity-based width/height expansion stays strictly clamped to kMaxPredictionNs
+		// and bounds.max_vel_expand_factor so multi-second coasting never explodes masks.
+		const float short_disp_x = bounded_displacement(track.vx, dt_vel, track_size, bounds);
+		const float short_disp_y = bounded_displacement(track.vy, dt_vel, track_size, bounds);
 		const float vel_expand_w =
-			std::min(2.0f * std::abs(disp_x), bounds.max_vel_expand_factor * track.width);
+			std::min(2.0f * std::abs(short_disp_x), bounds.max_vel_expand_factor * track.width);
 		const float vel_expand_h =
-			std::min(2.0f * std::abs(disp_y), bounds.max_vel_expand_factor * track.height);
+			std::min(2.0f * std::abs(short_disp_y), bounds.max_vel_expand_factor * track.height);
 		const float pred_w = (track.width + vel_expand_w) * hold_expand;
 		const float pred_h = (track.height + vel_expand_h) * hold_expand;
-		predicted_.push_back(
-			{track.cx + disp_x, track.cy + disp_y, pred_w, pred_h, track.angle, track.profile_risk});
+
+		// Decoupled analytic damped position coasting.
+		const CoastDisplacement disp = compute_coast_displacement(
+			track.vx, track.vy, age_ns, coast_ns, coast_damping, track_size, track.hit_count, bounds);
+		const float pred_cx = track.cx + disp.dx;
+		const float pred_cy = track.cy + disp.dy;
+
+		// Off-screen auto-cull during coasting: prune unmatched/stale tracks that glide
+		// completely past the frame border so they don't linger at the screen edge.
+		if (coast_ns > 0 && (!track.matched || age_ns > kMaxPredictionNs)) {
+			const bool off_screen = (pred_cx + 0.5f * pred_w < -kOffScreenCoastMargin) ||
+						(pred_cx - 0.5f * pred_w > 1.0f + kOffScreenCoastMargin) ||
+						(pred_cy + 0.5f * pred_h < -kOffScreenCoastMargin) ||
+						(pred_cy - 0.5f * pred_h > 1.0f + kOffScreenCoastMargin);
+			if (off_screen)
+				continue;
+		}
+
+		if (write_idx != i)
+			tracks_[write_idx] = track;
+		++write_idx;
+		predicted_.push_back({pred_cx, pred_cy, pred_w, pred_h, track.angle, track.profile_risk});
 	}
+	tracks_.erase(tracks_.begin() + static_cast<ptrdiff_t>(write_idx), tracks_.end());
 	return predicted_;
 }

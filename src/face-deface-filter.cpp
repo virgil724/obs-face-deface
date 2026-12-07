@@ -33,6 +33,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -51,6 +52,13 @@ enum class MaskType : long long {
 	Source = 5,
 	SolidCore = 6,
 	CleanPlate = 7,
+	Silhouette = 8,
+};
+
+enum class HeadSegCoverage : long long {
+	HeadHairFace = 0,
+	HeadAndSkin = 1,
+	FullPerson = 2,
 };
 
 bool is_sticker(MaskType type)
@@ -58,10 +66,45 @@ bool is_sticker(MaskType type)
 	return type == MaskType::Icon || type == MaskType::Source;
 }
 
+bool scenario_uses_raster_mask(ScenarioMode mode, bool keep_hands_only)
+{
+	return mode == ScenarioMode::HeadSegmentation || mode == ScenarioMode::PersonSilhouette ||
+	       (mode == ScenarioMode::HandcamGuard && keep_hands_only);
+}
+
+const char *scenario_monitor_label(ScenarioMode mode)
+{
+	switch (mode) {
+	case ScenarioMode::HandcamGuard:
+		return "HANDCAM GUARD";
+	case ScenarioMode::HeadSegmentation:
+		return "HEAD SEG";
+	case ScenarioMode::PersonSilhouette:
+		return "PERSON SILH";
+	case ScenarioMode::FaceMask:
+	default:
+		return "FACE MASK";
+	}
+}
+
+uint32_t multiclass_flags_for_coverage(HeadSegCoverage cov)
+{
+	switch (cov) {
+	case HeadSegCoverage::HeadAndSkin:
+		return MulticlassMaskFlags::kHeadAndSkin;
+	case HeadSegCoverage::FullPerson:
+		return MulticlassMaskFlags::kFullPerson;
+	case HeadSegCoverage::HeadHairFace:
+	default:
+		return MulticlassMaskFlags::kHeadHairFace;
+	}
+}
+
 constexpr const char *kModelFull = "full";
 constexpr const char *kModelShort = "short";
 
 constexpr uint32_t kDetectLongSide = 640;
+constexpr uint32_t kHeadSegLongSide = 256;
 constexpr uint32_t kMaskDivisor = 2;
 constexpr int kMaxBlurLevels = 6;
 constexpr float kMaxBlurSigmaTexels = 4.0f;
@@ -71,6 +114,9 @@ constexpr uint64_t kSourceLookupIntervalNs = 1000000000ULL;
 // Fresh post-transition detections required before clearing a transition cover_all latch.
 constexpr uint32_t kPostTransitionRequiredDetections = 2;
 constexpr uint32_t kOpaqueBlackRgba = 0xFF000000u;
+constexpr uint32_t kDefaultSilhouetteColor = 0xFF221412u; // Deep obsidian (#121422 in OBS ABGR)
+constexpr uint32_t kDefaultRimColor = 0xFFFFD800u;        // Neon cyan (#00D8FF in OBS ABGR)
+constexpr size_t kMaxCachedRasterMasks = 16;
 
 // A staged texture is ready to map without stalling after two frames (or one frame
 // for short lookahead windows so detection finishes before the ring deadline).
@@ -88,13 +134,44 @@ struct StageSlot {
 	bool pending = false;
 };
 
+struct FrameRasterMask {
+	uint64_t frame_id = 0;
+	RasterMaskKind kind = RasterMaskKind::None;
+	uint32_t width = 0;
+	uint32_t height = 0;
+	std::vector<uint8_t> data;
+	uint64_t seq = 0;
+
+	bool valid() const
+	{
+		return kind != RasterMaskKind::None && width > 0 && height > 0 &&
+		       data.size() >= static_cast<size_t>(width) * static_cast<size_t>(height);
+	}
+};
+
 // Snapshot of UI settings written by filter_update (UI thread) under settings_mutex
 // and copied onto the video/graphics thread at the start of tick/render.
 struct FilterSettings {
+	// P2: Scenario mode & options.
+	ScenarioMode scenario_mode = ScenarioMode::FaceMask;
+	bool pose_fallback = false;
+	bool keep_hands_only = true;
+	float hand_dilation_ratio = 0.22f;
+	bool workspace_roi_enabled = false;
+	NormalizedBox workspace_roi = {0.20f, 0.45f, 0.60f, 0.50f};
+	bool intrusion_latch = true;
+	bool overhead_180_detect = true;
+	uint32_t intrusion_cooldown_ms = 5000;
+	HeadSegCoverage head_seg_coverage = HeadSegCoverage::HeadHairFace;
+
 	MaskType mask_type = MaskType::Blur;
 	float strength = 1.0f;
 	bool adaptive_floor = true;
 	uint32_t solid_color = kOpaqueBlackRgba;
+	uint32_t silhouette_color = kDefaultSilhouetteColor;
+	uint32_t rim_color = kDefaultRimColor;
+	float rim_width = 4.0f;
+	float rim_intensity = 1.2f;
 	float core_threshold = 0.45f;
 	float mask_scale = 1.0f;
 	bool invert = false;
@@ -154,6 +231,17 @@ struct Filter {
 	gs_eparam_t *param_static_mask_use_alpha = nullptr;
 	gs_eparam_t *param_static_mask_threshold = nullptr;
 	gs_eparam_t *param_static_mask_invert = nullptr;
+	gs_eparam_t *param_invert_dynamic = nullptr;
+
+	// P2 effect uniforms.
+	gs_eparam_t *param_raster_mask_tex = nullptr;
+	gs_eparam_t *param_raster_mask_texel = nullptr;
+	gs_eparam_t *param_raster_mask_invert_src = nullptr;
+	gs_eparam_t *param_raster_mask_dilate = nullptr;
+	gs_eparam_t *param_silhouette_color = nullptr;
+	gs_eparam_t *param_rim_color = nullptr;
+	gs_eparam_t *param_rim_width = nullptr;
+	gs_eparam_t *param_rim_intensity = nullptr;
 
 	gs_texrender_t *input_render = nullptr;
 	gs_texrender_t *detect_render = nullptr;
@@ -164,6 +252,15 @@ struct Filter {
 	gs_texrender_t *output_render = nullptr;
 	gs_texrender_t *clean_plate_render = nullptr;
 	std::array<gs_texrender_t *, kMaxBlurLevels> blur_levels{};
+
+	// P2: Dynamic R8 GPU texture for segmentation / hand keep-masks (graphics thread only).
+	gs_texture_t *raster_mask_tex = nullptr;
+	uint32_t raster_mask_tex_w = 0;
+	uint32_t raster_mask_tex_h = 0;
+	FrameRasterMask latest_raster_mask;
+	std::deque<FrameRasterMask> lookahead_raster_masks;
+	uint64_t raster_mask_seq_counter = 0;
+	uint64_t uploaded_raster_mask_seq = 0;
 
 	// Per-tick output cache for Studio Mode (Preview + Program) so a single tick
 	// never double-renders, double-stages, or double-advances the lookahead ring.
@@ -216,10 +313,19 @@ struct Filter {
 	FaceTracker tracker;
 	FaceTracker release_tracker;
 
-	// P1: Safety Monitor telemetry state (graphics thread).
+	// P1/P2: Safety Monitor & scenario runtime state (graphics thread).
 	float last_inference_ms = 0.0f;
 	float last_min_face_score = 1.0f;
+	bool last_batch_model_ready = true;
+	bool pose_fallback_active = false;
 	std::string last_published_name;
+
+	// P2: HandcamGuard face-intrusion blackout latch.
+	std::atomic<bool> intrusion_latched{false};
+	std::atomic<bool> intrusion_dirty{false};
+	std::atomic<bool> intrusion_unlock_requested{false};
+	uint64_t intrusion_last_seen_ns = 0;
+	uint32_t intrusion_clean_frames = 0;
 
 	// Loaded images are owned exclusively by the video/graphics thread so
 	// gs_image_file_tick / filter_render never race with filter_update.
@@ -244,9 +350,10 @@ struct Filter {
 	FilterSettings pending_settings;
 	FilterSettings active_settings;
 
-	// Instant panic blackout hotkey (registered on parent source in filter_add).
+	// Instant panic blackout & intrusion unlock hotkeys (registered on parent source in filter_add).
 	std::mutex hotkey_mutex;
 	obs_hotkey_id panic_hotkey = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id unlock_intrusion_hotkey = OBS_INVALID_HOTKEY_ID;
 	std::atomic<bool> panic_latched{false};
 	std::atomic<bool> panic_dirty{false};
 };
@@ -494,6 +601,8 @@ gs_texture_t *render_privacy(Filter *f, gs_texture_t *input, uint32_t width, uin
 	case MaskType::Solid:
 	case MaskType::SolidCore:
 		return render_solid_to(f->privacy_render, f->active_settings.solid_color);
+	case MaskType::Silhouette:
+		return render_solid_to(f->privacy_render, f->active_settings.silhouette_color);
 	case MaskType::Background:
 		if (f->background.texture && f->background.cx > 0 && f->background.cy > 0)
 			return render_background_to(f->privacy_render, f->background, width, height);
@@ -515,46 +624,102 @@ float mask_feather(MaskType type)
 	return type == MaskType::Background || is_sticker(type) ? kFeatherTight : kFeatherSoft;
 }
 
-gs_texture_t *render_mask(Filter *f, const std::vector<TrackedFace> &faces, bool cover_all, bool has_static_zones,
-			  bool has_static_tex, uint32_t width, uint32_t height)
+gs_texture_t *upload_raster_mask(Filter *f, const FrameRasterMask &rm)
 {
-	const uint32_t mask_w = std::max(width / kMaskDivisor, 1u);
-	const uint32_t mask_h = std::max(height / kMaskDivisor, 1u);
+	if (!rm.valid())
+		return nullptr;
+	if (f->raster_mask_tex && (f->raster_mask_tex_w != rm.width || f->raster_mask_tex_h != rm.height)) {
+		gs_texture_destroy(f->raster_mask_tex);
+		f->raster_mask_tex = nullptr;
+		f->raster_mask_tex_w = 0;
+		f->raster_mask_tex_h = 0;
+		f->uploaded_raster_mask_seq = 0;
+	}
+	if (!f->raster_mask_tex) {
+		f->raster_mask_tex = gs_texture_create(rm.width, rm.height, GS_R8, 1, nullptr, GS_DYNAMIC);
+		if (!f->raster_mask_tex)
+			return nullptr;
+		f->raster_mask_tex_w = rm.width;
+		f->raster_mask_tex_h = rm.height;
+		f->uploaded_raster_mask_seq = 0;
+	}
+	if (f->uploaded_raster_mask_seq != rm.seq) {
+		gs_texture_set_image(f->raster_mask_tex, rm.data.data(), rm.width, false);
+		f->uploaded_raster_mask_seq = rm.seq;
+	}
+	return f->raster_mask_tex;
+}
+
+gs_texture_t *render_mask(Filter *f, const std::vector<TrackedFace> &faces, const FrameRasterMask *raster_mask,
+			  bool cover_all, bool invert_dynamic, bool has_static_zones, bool has_static_tex,
+			  uint32_t width, uint32_t height, bool &out_invert_applied)
+{
+	out_invert_applied = false;
+	const bool high_res_mask = (f->active_settings.mask_type == MaskType::Silhouette);
+	const uint32_t mask_w = high_res_mask ? width : std::max(width / kMaskDivisor, 1u);
+	const uint32_t mask_h = high_res_mask ? height : std::max(height / kMaskDivisor, 1u);
+	const float mask_scale_x = static_cast<float>(mask_w) / static_cast<float>(width);
+	const float mask_scale_y = static_cast<float>(mask_h) / static_cast<float>(height);
 	const float feather = mask_feather(f->active_settings.mask_type);
 
-	gs_texture_t *dynamic_mask = render_to(f->mask_render, mask_w, mask_h, [&] {
-		vec4 clear;
-		vec4_set(&clear, cover_all ? 1.0f : 0.0f, 0.0f, 0.0f, 1.0f);
-		gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
-		if (cover_all || faces.empty())
-			return;
+	gs_texture_t *dynamic_mask = nullptr;
+	if (!cover_all && raster_mask && raster_mask->valid() && f->param_raster_mask_tex) {
+		gs_texture_t *r8_tex = upload_raster_mask(f, *raster_mask);
+		if (!r8_tex)
+			return nullptr;
+		const bool is_keep_mask = (raster_mask->kind == RasterMaskKind::KeepMask);
+		const float dilate = is_keep_mask
+					     ? 1.25f
+					     : std::clamp((f->active_settings.mask_scale - 0.5f) * 3.0f, 0.0f, 4.0f);
+		dynamic_mask = render_to(f->mask_render, mask_w, mask_h, [&] {
+			gs_effect_set_texture(f->param_raster_mask_tex, r8_tex);
+			set_float2(f->param_raster_mask_texel, 1.0f / static_cast<float>(raster_mask->width),
+				   1.0f / static_cast<float>(raster_mask->height));
+			gs_effect_set_float(f->param_raster_mask_invert_src, is_keep_mask ? 1.0f : 0.0f);
+			gs_effect_set_float(f->param_raster_mask_dilate, dilate);
+			draw_technique(f->effect, "RasterMaskPrepare", r8_tex, mask_w, mask_h);
+		});
+	} else {
+		dynamic_mask = render_to(f->mask_render, mask_w, mask_h, [&] {
+			vec4 clear;
+			vec4_set(&clear, cover_all ? 1.0f : 0.0f, 0.0f, 0.0f, 1.0f);
+			gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
+			if (cover_all || faces.empty())
+				return;
 
-		gs_blend_state_push();
-		gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
-		gs_enable_blending(true);
-		gs_effect_set_float(f->param_inner_ratio, 1.0f / feather);
-		for (const TrackedFace &face : faces) {
-			const FaceCircle circle = face_circle(face, width, height, feather, f->active_settings.mask_scale);
-			const float radius = circle.outer_radius / kMaskDivisor;
-			const uint32_t side = static_cast<uint32_t>(std::ceil(radius * 2.0f));
-			if (side == 0)
-				continue;
-			gs_matrix_push();
-			gs_matrix_translate3f(circle.cx / kMaskDivisor - side * 0.5f,
-					      circle.cy / kMaskDivisor - side * 0.5f, 0.0f);
-			draw_technique(f->effect, "FaceMask", nullptr, side, side);
-			gs_matrix_pop();
-		}
-		gs_blend_state_pop();
-	});
+			gs_blend_state_push();
+			gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+			gs_enable_blending(true);
+			gs_effect_set_float(f->param_inner_ratio, 1.0f / feather);
+			for (const TrackedFace &face : faces) {
+				const FaceCircle circle =
+					face_circle(face, width, height, feather, f->active_settings.mask_scale);
+				const float rx = circle.outer_radius * mask_scale_x;
+				const float ry = circle.outer_radius * mask_scale_y;
+				const uint32_t side_w = static_cast<uint32_t>(std::ceil(rx * 2.0f));
+				const uint32_t side_h = static_cast<uint32_t>(std::ceil(ry * 2.0f));
+				if (side_w == 0 || side_h == 0)
+					continue;
+				gs_matrix_push();
+				gs_matrix_translate3f(circle.cx * mask_scale_x - side_w * 0.5f,
+						      circle.cy * mask_scale_y - side_h * 0.5f, 0.0f);
+				draw_technique(f->effect, "FaceMask", nullptr, side_w, side_h);
+				gs_matrix_pop();
+			}
+			gs_blend_state_pop();
+		});
+	}
 
 	if (!dynamic_mask || cover_all || !has_static_zones)
 		return dynamic_mask;
 
+	out_invert_applied = true;
 	const PackedStaticZoneUniforms u = f->active_settings.static_zones.pack_uniforms();
 	const StaticMaskImageConfig &img_cfg = f->active_settings.static_zones.mask_image();
 	return render_to(f->mask_union_render, width, height, [&] {
 		gs_effect_set_texture(f->param_mask, dynamic_mask);
+		if (f->param_invert_dynamic)
+			gs_effect_set_float(f->param_invert_dynamic, invert_dynamic ? 1.0f : 0.0f);
 		for (size_t i = 0; i < kMaxStaticZones; ++i) {
 			vec4 rect;
 			vec4_set(&rect, u.rects[i][0], u.rects[i][1], u.rects[i][2], u.rects[i][3]);
@@ -572,7 +737,8 @@ gs_texture_t *render_mask(Filter *f, const std::vector<TrackedFace> &faces, bool
 
 // Draws to the active render target with sRGB handling like obs_source_process_filter_end.
 void draw_output(Filter *f, gs_texture_t *input, gs_texture_t *privacy, gs_texture_t *clean_plate, gs_texture_t *mask,
-		 bool use_solid_core, bool use_clean_plate, bool invert, uint32_t width, uint32_t height)
+		 bool use_solid_core, bool use_clean_plate, bool use_silhouette, bool invert, uint32_t width,
+		 uint32_t height)
 {
 	const bool previous_srgb = gs_framebuffer_srgb_enabled();
 	gs_enable_framebuffer_srgb(true);
@@ -587,6 +753,18 @@ void draw_output(Filter *f, gs_texture_t *input, gs_texture_t *privacy, gs_textu
 		gs_effect_set_vec4(f->param_solid_core_color, &core_color);
 		gs_effect_set_float(f->param_core_threshold, f->active_settings.core_threshold);
 		draw_technique(f->effect, "SolidCoreFeathered", input, width, height);
+	} else if (use_silhouette) {
+		vec4 sil_color;
+		vec4 rim_col;
+		vec4_from_rgba_srgb(&sil_color, f->active_settings.silhouette_color | 0xFF000000u);
+		vec4_from_rgba_srgb(&rim_col, f->active_settings.rim_color | 0xFF000000u);
+		gs_effect_set_vec4(f->param_silhouette_color, &sil_color);
+		gs_effect_set_vec4(f->param_rim_color, &rim_col);
+		set_float2(f->param_image_size, static_cast<float>(width), static_cast<float>(height));
+		gs_effect_set_float(f->param_core_threshold, f->active_settings.core_threshold);
+		gs_effect_set_float(f->param_rim_width, f->active_settings.rim_width);
+		gs_effect_set_float(f->param_rim_intensity, f->active_settings.rim_intensity);
+		draw_technique(f->effect, "SilhouetteComposite", input, width, height);
 	} else if (use_clean_plate && clean_plate) {
 		gs_effect_set_texture_srgb(f->param_clean_plate, clean_plate);
 		gs_effect_set_float(f->param_core_threshold, f->active_settings.core_threshold);
@@ -824,6 +1002,12 @@ void reset_detection_pipeline(Filter *f)
 	f->last_stage_ns = 0;
 	f->tracker.reset();
 	f->release_tracker.reset();
+	f->latest_raster_mask = {};
+	f->lookahead_raster_masks.clear();
+	f->uploaded_raster_mask_seq = 0;
+	f->last_batch_model_ready = true;
+	f->pose_fallback_active = false;
+	f->intrusion_clean_frames = 0;
 	if (f->lookahead_pool)
 		f->lookahead_pool->ring().clear();
 	f->last_release_dec = {};
@@ -867,7 +1051,9 @@ void stage_detection_frame(Filter *f, gs_texture_t *input, uint32_t width, uint3
 	    now_ns - f->last_stage_ns < f->active_settings.interval_ns)
 		return;
 
-	const float scale = std::min(1.0f, static_cast<float>(kDetectLongSide) / std::max(width, height));
+	const uint32_t target_long_side =
+		(f->active_settings.scenario_mode == ScenarioMode::HeadSegmentation) ? kHeadSegLongSide : kDetectLongSide;
+	const float scale = std::min(1.0f, static_cast<float>(target_long_side) / std::max(width, height));
 	const uint32_t detect_w = std::max(static_cast<uint32_t>(width * scale), 1u);
 	const uint32_t detect_h = std::max(static_cast<uint32_t>(height * scale), 1u);
 
@@ -980,8 +1166,9 @@ void tick_animated_image(gs_image_file_t &image, uint64_t elapsed_ns)
 }
 
 void publish_safety_snapshot(Filter *f, uint32_t width, uint32_t height, uint64_t now_ns, bool panic_active,
-			     bool cover_all, bool detection_stale, bool ring_fail_closed, bool has_static_zones,
-			     bool mask_active, const std::vector<TrackedFace> &faces)
+			     bool intrusion_active, bool model_missing, bool pose_fallback_used, bool cover_all,
+			     bool detection_stale, bool ring_fail_closed, bool has_static_zones, bool mask_active,
+			     const std::vector<TrackedFace> &faces)
 {
 	obs_source_t *parent = obs_filter_get_parent(f->source);
 	const char *raw_name = parent ? obs_source_get_name(parent) : obs_source_get_name(f->source);
@@ -1003,19 +1190,25 @@ void publish_safety_snapshot(Filter *f, uint32_t width, uint32_t height, uint64_
 	const bool low_conf = !faces.empty() && (f->last_min_face_score < f->active_settings.min_confidence + 0.12f);
 
 	uint32_t flags = kSafetyFlagNone;
-	if (!panic_active && !cover_all && !detection_stale && !ring_fail_closed)
+	if (!panic_active && !intrusion_active && !model_missing && !cover_all && !detection_stale && !ring_fail_closed)
 		flags |= kSafetyFlagLocked;
 	if (panic_active)
 		flags |= kSafetyFlagPanic;
+	if (intrusion_active)
+		flags |= kSafetyFlagIntrusionLatched;
+	if (model_missing)
+		flags |= kSafetyFlagModelMissing | kSafetyFlagFailClosed;
 	if (f->tripwire.is_latched())
 		flags |= kSafetyFlagMotionTrip;
 	if (ring_fail_closed || (f->active_settings.fail_closed && (detection_stale || f->transition_latched)))
 		flags |= kSafetyFlagFailClosed;
-	if (!panic_active && !f->active_settings.fail_closed && detection_stale)
+	if (!panic_active && !intrusion_active && !model_missing && !f->active_settings.fail_closed && detection_stale)
 		flags |= kSafetyFlagUnmasked;
-	if (!panic_active && !cover_all && low_conf)
+	if (!panic_active && !intrusion_active && !cover_all && pose_fallback_used)
+		flags |= kSafetyFlagPoseFallback;
+	if (!panic_active && !intrusion_active && !cover_all && low_conf)
 		flags |= kSafetyFlagLowConfidence;
-	if (!panic_active && !cover_all && edge_warning)
+	if (!panic_active && !intrusion_active && !cover_all && edge_warning)
 		flags |= kSafetyFlagEdgeWarning;
 	if (f->lookahead_pool && f->lookahead_pool->ring().vram_clamped())
 		flags |= kSafetyFlagVramClamped;
@@ -1024,6 +1217,7 @@ void publish_safety_snapshot(Filter *f, uint32_t width, uint32_t height, uint64_
 
 	FilterSafetySnapshot snap;
 	snap.instance_name = std::move(name);
+	snap.scenario_label = scenario_monitor_label(f->active_settings.scenario_mode);
 	snap.flags = flags;
 	snap.state = compute_safety_state(flags);
 	snap.face_count = static_cast<uint32_t>(faces.size());
@@ -1060,24 +1254,47 @@ bool toggle_panic_latch(Filter *f)
 	return now_latched;
 }
 
+void request_intrusion_unlock(Filter *f)
+{
+	f->intrusion_unlock_requested.store(true, std::memory_order_release);
+	f->intrusion_dirty.store(true, std::memory_order_release);
+	blog(LOG_INFO, LOG_PREFIX "intrusion latch unlock requested");
+}
+
 void panic_hotkey_callback(void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed)
 {
 	if (!pressed)
 		return;
 	Filter *f = static_cast<Filter *>(data);
-	toggle_panic_latch(f);
+	const bool now_latched = toggle_panic_latch(f);
+	if (!now_latched && f->intrusion_latched.load(std::memory_order_acquire))
+		request_intrusion_unlock(f);
+}
+
+void unlock_intrusion_hotkey_callback(void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed)
+{
+	if (!pressed)
+		return;
+	Filter *f = static_cast<Filter *>(data);
+	if (f->intrusion_latched.load(std::memory_order_acquire))
+		request_intrusion_unlock(f);
 }
 
 void unregister_panic_hotkey(Filter *f)
 {
-	obs_hotkey_id id = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id panic_id = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id unlock_id = OBS_INVALID_HOTKEY_ID;
 	{
 		std::lock_guard<std::mutex> lock(f->hotkey_mutex);
-		id = f->panic_hotkey;
+		panic_id = f->panic_hotkey;
 		f->panic_hotkey = OBS_INVALID_HOTKEY_ID;
+		unlock_id = f->unlock_intrusion_hotkey;
+		f->unlock_intrusion_hotkey = OBS_INVALID_HOTKEY_ID;
 	}
-	if (id != OBS_INVALID_HOTKEY_ID)
-		obs_hotkey_unregister(id);
+	if (panic_id != OBS_INVALID_HOTKEY_ID)
+		obs_hotkey_unregister(panic_id);
+	if (unlock_id != OBS_INVALID_HOTKEY_ID)
+		obs_hotkey_unregister(unlock_id);
 }
 
 std::string zone_prop_key(size_t index, const char *suffix)
@@ -1103,12 +1320,18 @@ void filter_add(void *data, obs_source_t *parent)
 
 	const obs_hotkey_id id = obs_hotkey_register_source(parent, "obs_face_deface.panic_blackout",
 							    obs_module_text("PanicBlackout"), panic_hotkey_callback, f);
-	if (id == OBS_INVALID_HOTKEY_ID) {
+	if (id == OBS_INVALID_HOTKEY_ID)
 		blog(LOG_WARNING, LOG_PREFIX "failed to register panic blackout hotkey on parent source");
-		return;
-	}
+
+	const obs_hotkey_id unlock_id = obs_hotkey_register_source(parent, "obs_face_deface.unlock_intrusion",
+								   obs_module_text("IntrusionUnlockHotkey"),
+								   unlock_intrusion_hotkey_callback, f);
+	if (unlock_id == OBS_INVALID_HOTKEY_ID)
+		blog(LOG_WARNING, LOG_PREFIX "failed to register intrusion unlock hotkey on parent source");
+
 	std::lock_guard<std::mutex> lock(f->hotkey_mutex);
 	f->panic_hotkey = id;
+	f->unlock_intrusion_hotkey = unlock_id;
 }
 
 void filter_remove(void *data, obs_source_t *)
@@ -1129,10 +1352,38 @@ void filter_update(void *data, obs_data_t *settings)
 	Filter *f = static_cast<Filter *>(data);
 
 	FilterSettings next;
+	const long long raw_scenario =
+		std::clamp<long long>(obs_data_get_int(settings, "scenario_mode"), 0, 3);
+	next.scenario_mode = static_cast<ScenarioMode>(raw_scenario);
+	next.pose_fallback = obs_data_get_bool(settings, "pose_fallback");
+	next.keep_hands_only = obs_data_get_bool(settings, "keep_hands_only");
+	next.hand_dilation_ratio =
+		std::clamp(static_cast<float>(obs_data_get_int(settings, "hand_dilation")) / 100.0f, 0.05f, 0.50f);
+	next.workspace_roi_enabled = obs_data_get_bool(settings, "workspace_roi_enabled");
+	next.workspace_roi.x =
+		std::clamp(static_cast<float>(obs_data_get_int(settings, "workspace_roi_x")) / 100.0f, 0.0f, 1.0f);
+	next.workspace_roi.y =
+		std::clamp(static_cast<float>(obs_data_get_int(settings, "workspace_roi_y")) / 100.0f, 0.0f, 1.0f);
+	next.workspace_roi.width =
+		std::clamp(static_cast<float>(obs_data_get_int(settings, "workspace_roi_w")) / 100.0f, 0.01f, 1.0f);
+	next.workspace_roi.height =
+		std::clamp(static_cast<float>(obs_data_get_int(settings, "workspace_roi_h")) / 100.0f, 0.01f, 1.0f);
+	next.intrusion_latch = obs_data_get_bool(settings, "intrusion_latch");
+	next.overhead_180_detect = obs_data_get_bool(settings, "overhead_180_detect");
+	next.intrusion_cooldown_ms = static_cast<uint32_t>(
+		std::clamp<long long>(obs_data_get_int(settings, "intrusion_cooldown_ms"), 0, 60000));
+	next.head_seg_coverage = static_cast<HeadSegCoverage>(
+		std::clamp<long long>(obs_data_get_int(settings, "head_seg_coverage"), 0, 2));
+
 	next.mask_type = static_cast<MaskType>(obs_data_get_int(settings, "mask_type"));
 	next.strength = static_cast<float>(obs_data_get_int(settings, "strength")) / 100.0f;
 	next.adaptive_floor = obs_data_get_bool(settings, "adaptive_floor");
 	next.solid_color = static_cast<uint32_t>(obs_data_get_int(settings, "solid_color"));
+	next.silhouette_color = static_cast<uint32_t>(obs_data_get_int(settings, "silhouette_color"));
+	next.rim_color = static_cast<uint32_t>(obs_data_get_int(settings, "rim_color"));
+	next.rim_width = static_cast<float>(std::clamp<long long>(obs_data_get_int(settings, "rim_width"), 0, 20));
+	next.rim_intensity =
+		static_cast<float>(std::clamp<long long>(obs_data_get_int(settings, "rim_intensity"), 0, 200)) / 100.0f;
 	next.core_threshold =
 		std::clamp(static_cast<float>(obs_data_get_int(settings, "core_threshold")) / 100.0f, 0.05f, 0.95f);
 	next.mask_scale = static_cast<float>(obs_data_get_int(settings, "mask_scale")) / 100.0f;
@@ -1194,13 +1445,26 @@ void filter_update(void *data, obs_data_t *settings)
 	f->worker->set_min_confidence(next.min_confidence);
 
 	const bool use_short = std::strcmp(obs_data_get_string(settings, "model"), kModelShort) == 0;
-	const std::string model =
+	ScenarioWorkerConfig worker_cfg;
+	worker_cfg.mode = next.scenario_mode;
+	worker_cfg.face_model_path =
 		module_file(use_short ? "models/blaze_face_short_range.tflite" : "models/blaze_face_full_range.tflite");
-	if (model.empty()) {
-		blog(LOG_ERROR, LOG_PREFIX "model file is missing from the plugin data directory");
-	} else if (f->worker->set_model(model)) {
+	worker_cfg.pose_model_path = module_file("models/pose_landmarker_lite.task");
+	worker_cfg.hand_model_path = module_file("models/hand_landmarker.task");
+	worker_cfg.head_seg_model_path = module_file("models/selfie_multiclass_256x256.tflite");
+	worker_cfg.person_seg_model_path = module_file("models/selfie_segmenter_landscape.tflite");
+	worker_cfg.pose_fallback = next.pose_fallback;
+	worker_cfg.keep_hands_only = next.keep_hands_only;
+	worker_cfg.intrusion_latch = next.intrusion_latch;
+	worker_cfg.overhead_180_detect = next.overhead_180_detect;
+	worker_cfg.hand_dilation_ratio = next.hand_dilation_ratio;
+	worker_cfg.workspace_roi_mode =
+		next.workspace_roi_enabled ? WorkspaceRoiMode::Union : WorkspaceRoiMode::None;
+	worker_cfg.workspace_roi = next.workspace_roi;
+	worker_cfg.multiclass_flags = multiclass_flags_for_coverage(next.head_seg_coverage);
+
+	if (f->worker->set_scenario_config(worker_cfg))
 		f->transition_reset_pending.store(true, std::memory_order_release);
-	}
 
 	{
 		std::lock_guard<std::mutex> lock(f->settings_mutex);
@@ -1250,6 +1514,16 @@ void *filter_create(obs_data_t *settings, obs_source_t *source)
 		f->param_static_mask_use_alpha = gs_effect_get_param_by_name(f->effect, "static_mask_use_alpha");
 		f->param_static_mask_threshold = gs_effect_get_param_by_name(f->effect, "static_mask_threshold");
 		f->param_static_mask_invert = gs_effect_get_param_by_name(f->effect, "static_mask_invert");
+		f->param_invert_dynamic = gs_effect_get_param_by_name(f->effect, "invert_dynamic");
+
+		f->param_raster_mask_tex = gs_effect_get_param_by_name(f->effect, "raster_mask_tex");
+		f->param_raster_mask_texel = gs_effect_get_param_by_name(f->effect, "raster_mask_texel");
+		f->param_raster_mask_invert_src = gs_effect_get_param_by_name(f->effect, "raster_mask_invert_src");
+		f->param_raster_mask_dilate = gs_effect_get_param_by_name(f->effect, "raster_mask_dilate");
+		f->param_silhouette_color = gs_effect_get_param_by_name(f->effect, "silhouette_color");
+		f->param_rim_color = gs_effect_get_param_by_name(f->effect, "rim_color");
+		f->param_rim_width = gs_effect_get_param_by_name(f->effect, "rim_width");
+		f->param_rim_intensity = gs_effect_get_param_by_name(f->effect, "rim_intensity");
 	} else {
 		blog(LOG_ERROR, LOG_PREFIX "cannot load %s: %s", effect_path.c_str(), errors ? errors : "unknown");
 	}
@@ -1289,6 +1563,8 @@ void filter_destroy(void *data)
 	gs_texrender_destroy(f->sticker_render);
 	gs_texrender_destroy(f->output_render);
 	gs_texrender_destroy(f->clean_plate_render);
+	gs_texture_destroy(f->raster_mask_tex);
+	f->raster_mask_tex = nullptr;
 	for (gs_texrender_t *render : f->blur_levels)
 		gs_texrender_destroy(render);
 	gs_effect_destroy(f->effect);
@@ -1332,6 +1608,7 @@ void filter_render(void *data, gs_effect_t *)
 	const bool settings_changed = sync_settings(f);
 	ensure_images_loaded(f, /*in_graphics=*/true);
 	if (settings_changed || f->panic_dirty.exchange(false, std::memory_order_acq_rel) ||
+	    f->intrusion_dirty.exchange(false, std::memory_order_acq_rel) ||
 	    f->capture_clean_plate_pending.load(std::memory_order_acquire) ||
 	    f->clear_clean_plate_pending.load(std::memory_order_acquire))
 		f->processed_frame = false;
@@ -1339,9 +1616,23 @@ void filter_render(void *data, gs_effect_t *)
 	const bool panic_active = f->panic_latched.load(std::memory_order_acquire);
 	if (!panic_active && f->was_panic) {
 		// Panic was just released: flush pre-panic state and wait for fresh detections.
+		f->intrusion_latched.store(false, std::memory_order_release);
+		f->intrusion_clean_frames = 0;
 		f->transition_reset_pending.store(true, std::memory_order_release);
 		f->was_panic = false;
 		f->processed_frame = false;
+	}
+	if (f->intrusion_unlock_requested.exchange(false, std::memory_order_acq_rel)) {
+		f->intrusion_latched.store(false, std::memory_order_release);
+		f->intrusion_clean_frames = 0;
+		f->transition_reset_pending.store(true, std::memory_order_release);
+		f->processed_frame = false;
+	}
+	if (f->active_settings.scenario_mode != ScenarioMode::HandcamGuard || !f->active_settings.intrusion_latch) {
+		if (f->intrusion_latched.exchange(false, std::memory_order_acq_rel)) {
+			f->intrusion_clean_frames = 0;
+			f->processed_frame = false;
+		}
 	}
 
 	obs_source_t *target = obs_filter_get_target(f->source);
@@ -1407,15 +1698,19 @@ void filter_render(void *data, gs_effect_t *)
 		if (!f->was_panic && f->lookahead_pool)
 			f->lookahead_pool->ring().clear();
 		f->was_panic = true;
-		publish_safety_snapshot(f, width, height, now_ns, /*panic=*/true, /*cover_all=*/true,
-					/*detection_stale=*/false, /*ring_fail_closed=*/false, has_static_zones,
-					/*mask_active=*/true, {});
+		publish_safety_snapshot(f, width, height, now_ns, /*panic=*/true,
+					/*intrusion=*/f->intrusion_latched.load(std::memory_order_acquire),
+					/*model_missing=*/f->worker->has_model_error(), /*pose_fallback=*/false,
+					/*cover_all=*/true, /*detection_stale=*/false, /*ring_fail_closed=*/false,
+					has_static_zones, /*mask_active=*/true, {});
 		draw_panic_cached(f, width, height);
 		return;
 	}
 
 	if (!f->effect) {
-		publish_safety_snapshot(f, width, height, now_ns, /*panic=*/false, f->active_settings.fail_closed,
+		publish_safety_snapshot(f, width, height, now_ns, /*panic=*/false,
+					/*intrusion=*/f->intrusion_latched.load(std::memory_order_acquire),
+					/*model_missing=*/true, /*pose_fallback=*/false, f->active_settings.fail_closed,
 					/*detection_stale=*/true, /*ring_fail_closed=*/false, has_static_zones,
 					f->active_settings.fail_closed, {});
 		if (f->active_settings.fail_closed)
@@ -1453,9 +1748,12 @@ void filter_render(void *data, gs_effect_t *)
 	if (!input) {
 		gs_blend_state_pop();
 		reset_detection_pipeline(f);
-		publish_safety_snapshot(f, width, height, now_ns, /*panic=*/false, f->active_settings.fail_closed,
-					/*detection_stale=*/true, /*ring_fail_closed=*/false, has_static_zones,
-					f->active_settings.fail_closed, {});
+		publish_safety_snapshot(f, width, height, now_ns, /*panic=*/false,
+					/*intrusion=*/f->intrusion_latched.load(std::memory_order_acquire),
+					/*model_missing=*/f->worker->has_model_error(), /*pose_fallback=*/false,
+					f->active_settings.fail_closed, /*detection_stale=*/true,
+					/*ring_fail_closed=*/false, has_static_zones, f->active_settings.fail_closed,
+					{});
 		if (f->active_settings.fail_closed)
 			draw_blackout_cached(f, width, height, kOpaqueBlackRgba);
 		else
@@ -1498,14 +1796,21 @@ void filter_render(void *data, gs_effect_t *)
 			if (!slot_rt || !copy_texture_to(slot_rt, input, width, height))
 				ring_copy_failed = true;
 		}
-		stage_detection_frame(f, input, width, height, now_ns, stage_frame_id,
-				      /*bypass_interval=*/!bypass || f->tripwire.is_latched());
+		stage_detection_frame(
+			f, input, width, height, now_ns, stage_frame_id,
+			/*bypass_interval=*/!bypass || f->tripwire.is_latched() ||
+				f->intrusion_latched.load(std::memory_order_acquire));
 
 		DetectionBatch batch;
 		while (f->worker->take_result(batch)) {
 			if (batch.generation != f->expected_generation)
 				continue;
+			f->last_batch_model_ready = batch.model_ready;
+			if (!batch.model_ready)
+				continue;
+
 			f->last_inference_ms = batch.inference_ms;
+			f->pose_fallback_active = batch.pose_fallback_used;
 			if (!batch.faces.empty()) {
 				float min_s = 1.0f;
 				for (const FaceDetection &d : batch.faces)
@@ -1514,6 +1819,51 @@ void filter_render(void *data, gs_effect_t *)
 			} else {
 				f->last_min_face_score = 1.0f;
 			}
+
+			// HandcamGuard face-intrusion latch with configurable clean cooldown.
+			if (batch.scenario == ScenarioMode::HandcamGuard && f->active_settings.intrusion_latch) {
+				if (batch.intrusion_detected) {
+					if (!f->intrusion_latched.exchange(true, std::memory_order_acq_rel))
+						blog(LOG_WARNING,
+						     LOG_PREFIX "HandcamGuard face intrusion detected — blackout latched");
+					f->intrusion_last_seen_ns = now_ns;
+					f->intrusion_clean_frames = 0;
+				} else if (f->intrusion_latched.load(std::memory_order_acquire)) {
+					f->intrusion_clean_frames++;
+					if (f->active_settings.intrusion_cooldown_ms > 0 &&
+					    f->intrusion_clean_frames >= kPostTransitionRequiredDetections) {
+						const uint64_t cooldown_ns =
+							static_cast<uint64_t>(f->active_settings.intrusion_cooldown_ms) *
+							1000000ULL;
+						if (now_ns >= f->intrusion_last_seen_ns &&
+						    (now_ns - f->intrusion_last_seen_ns) >= cooldown_ns) {
+							f->intrusion_latched.store(false, std::memory_order_release);
+							f->intrusion_clean_frames = 0;
+							blog(LOG_INFO,
+							     LOG_PREFIX "HandcamGuard intrusion latch cleared after cooldown");
+						}
+					}
+				}
+			}
+
+			if (batch.mask_kind != RasterMaskKind::None && batch.mask_width > 0 && batch.mask_height > 0 &&
+			    batch.raster_mask.size() >=
+				    static_cast<size_t>(batch.mask_width) * static_cast<size_t>(batch.mask_height)) {
+				FrameRasterMask rm;
+				rm.frame_id = batch.frame_id;
+				rm.kind = batch.mask_kind;
+				rm.width = static_cast<uint32_t>(batch.mask_width);
+				rm.height = static_cast<uint32_t>(batch.mask_height);
+				rm.data = std::move(batch.raster_mask);
+				rm.seq = ++f->raster_mask_seq_counter;
+				if (!bypass && batch.frame_id != 0) {
+					if (f->lookahead_raster_masks.size() >= kMaxCachedRasterMasks)
+						f->lookahead_raster_masks.pop_front();
+					f->lookahead_raster_masks.push_back(rm);
+				}
+				f->latest_raster_mask = std::move(rm);
+			}
+
 			f->tracker.update(batch);
 			if (!bypass && batch.frame_id != 0)
 				f->lookahead_pool->ring().submit_detection(batch.frame_id, std::move(batch.faces));
@@ -1579,19 +1929,53 @@ void filter_render(void *data, gs_effect_t *)
 		}
 	}
 
+	const bool intrusion_active = f->intrusion_latched.load(std::memory_order_acquire);
+	const bool model_missing = f->worker->has_model_error() || !f->last_batch_model_ready;
+	if (intrusion_active) {
+		gs_blend_state_pop();
+		publish_safety_snapshot(f, width, height, now_ns, /*panic=*/false, /*intrusion=*/true, model_missing,
+					/*pose_fallback=*/false, /*cover_all=*/true, /*detection_stale=*/false,
+					/*ring_fail_closed=*/false, has_static_zones, /*mask_active=*/true, {});
+		draw_panic_cached(f, width, height);
+		return;
+	}
+
+	const bool expects_raster_mask =
+		scenario_uses_raster_mask(f->active_settings.scenario_mode, f->active_settings.keep_hands_only);
+	const FrameRasterMask *active_raster_mask = nullptr;
+	if (expects_raster_mask) {
+		if (!bypass && f->last_release_dec.ready && !f->last_release_dec.fail_closed) {
+			while (!f->lookahead_raster_masks.empty() &&
+			       f->lookahead_raster_masks.front().frame_id < f->last_release_dec.frame_id) {
+				f->lookahead_raster_masks.pop_front();
+			}
+			for (const FrameRasterMask &rm : f->lookahead_raster_masks) {
+				if (rm.frame_id == f->last_release_dec.frame_id) {
+					active_raster_mask = &rm;
+					break;
+				}
+			}
+		}
+		if (!active_raster_mask && f->latest_raster_mask.valid())
+			active_raster_mask = &f->latest_raster_mask;
+	}
+
 	const uint64_t last_capture_ns = f->tracker.last_capture_ns();
 	const bool detection_stale = last_capture_ns == 0 || now_ns - last_capture_ns > kStaleDetectionNs;
 	const bool motion_tripped = f->tripwire.is_latched();
+	const bool raster_missing = expects_raster_mask && (!active_raster_mask || !active_raster_mask->valid());
+	const bool face_box_mode = !expects_raster_mask;
 	// The tracker keeps lost faces for the hold time, so `mask_faces` empties only after it.
-	const bool cover_all = ring_fail_closed || motion_tripped ||
+	// Missing/failed scenario models ALWAYS fail closed (never fail open).
+	const bool cover_all = model_missing || ring_fail_closed || motion_tripped || raster_missing ||
 			       (f->active_settings.fail_closed && (detection_stale || f->transition_latched)) ||
-			       (f->active_settings.cover_no_face && mask_faces.empty());
+			       (face_box_mode && f->active_settings.cover_no_face && mask_faces.empty());
 	gs_blend_state_pop();
 
 	// Resolve sticker texture before deciding use_mask so a missing/0x0/recursive
 	// sticker falls back to a protective blur mask instead of raw passthrough.
 	Sticker sticker;
-	if (!cover_all && !sticker_faces.empty() && is_sticker(f->active_settings.mask_type)) {
+	if (!cover_all && !expects_raster_mask && !sticker_faces.empty() && is_sticker(f->active_settings.mask_type)) {
 		if (f->active_settings.mask_type == MaskType::Icon)
 			sticker = {f->icon.texture, f->icon.cx, f->icon.cy, false};
 		else if (f->active_settings.mask_type == MaskType::Source)
@@ -1601,7 +1985,10 @@ void filter_render(void *data, gs_effect_t *)
 	const bool sticker_needs_mask = is_sticker(f->active_settings.mask_type) && !mask_faces.empty() &&
 					(!has_valid_sticker || f->active_settings.backing_mask);
 
-	const bool use_mask = cover_all || f->active_settings.invert || has_static_zones ||
+	const bool invert_dynamic =
+		f->active_settings.invert &&
+		!(f->active_settings.scenario_mode == ScenarioMode::HandcamGuard && f->active_settings.keep_hands_only);
+	const bool use_mask = cover_all || invert_dynamic || has_static_zones || expects_raster_mask ||
 			      (!is_sticker(f->active_settings.mask_type) && !mask_faces.empty()) || sticker_needs_mask;
 
 	gs_texture_t *clean_plate_tex =
@@ -1612,43 +1999,50 @@ void filter_render(void *data, gs_effect_t *)
 	const bool use_solid_core_shader =
 		(f->active_settings.mask_type == MaskType::SolidCore) && f->param_solid_core_color &&
 		f->param_core_threshold;
+	const bool use_silhouette_shader =
+		(f->active_settings.mask_type == MaskType::Silhouette) && f->param_silhouette_color &&
+		f->param_rim_color && f->param_rim_width && f->param_rim_intensity && f->param_core_threshold;
 	const bool use_clean_plate_shader =
 		(f->active_settings.mask_type == MaskType::CleanPlate) && (clean_plate_tex != nullptr) &&
 		f->param_clean_plate && f->param_core_threshold && f->param_clean_plate_opacity;
-	const bool needs_privacy_tex = !use_solid_core_shader && !use_clean_plate_shader;
+	const bool needs_privacy_tex = !use_solid_core_shader && !use_silhouette_shader && !use_clean_plate_shader;
 
 	gs_texture_t *privacy = nullptr;
 	gs_texture_t *mask = nullptr;
+	bool invert_applied_in_mask = false;
 	if (use_mask) {
 		gs_blend_state_push();
 		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
 		float max_face_px = max_face_size_pixels(mask_faces, width, height);
-		if (cover_all && f->active_settings.adaptive_floor)
+		if ((cover_all || expects_raster_mask) && f->active_settings.adaptive_floor)
 			max_face_px = std::max(max_face_px, static_cast<float>(std::min(width, height)) * 0.45f);
 		if (needs_privacy_tex)
 			privacy = render_privacy(f, render_input, width, height, max_face_px);
-		mask = render_mask(f, mask_faces, cover_all, has_static_zones, has_static_tex, width, height);
+		mask = render_mask(f, mask_faces, expects_raster_mask ? active_raster_mask : nullptr, cover_all,
+				   invert_dynamic, has_static_zones, has_static_tex, width, height,
+				   invert_applied_in_mask);
 		gs_blend_state_pop();
 	}
 
 	const bool mask_pipeline_ok = mask && (!needs_privacy_tex || privacy);
-	if (use_mask && !mask_pipeline_ok && f->active_settings.fail_closed) {
-		publish_safety_snapshot(f, width, height, now_ns, /*panic=*/false, /*cover_all=*/true,
-					detection_stale, /*ring_fail_closed=*/true, has_static_zones,
-					/*mask_active=*/true, sticker_faces);
+	if (use_mask && !mask_pipeline_ok && (f->active_settings.fail_closed || model_missing)) {
+		publish_safety_snapshot(f, width, height, now_ns, /*panic=*/false, /*intrusion=*/false, model_missing,
+					f->pose_fallback_active, /*cover_all=*/true, detection_stale,
+					/*ring_fail_closed=*/true, has_static_zones, /*mask_active=*/true,
+					sticker_faces);
 		draw_blackout_cached(f, width, height, kOpaqueBlackRgba);
 		return;
 	}
 
 	const bool composite_ready = use_mask && mask_pipeline_ok;
-	const bool effective_invert = f->active_settings.invert && !cover_all;
+	const bool effective_invert = invert_dynamic && !cover_all && !invert_applied_in_mask;
 
 	gs_texture_t *final_tex = render_to(f->output_render, width, height, [&] {
 		gs_blend_state_push();
 		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
 		if (composite_ready)
 			draw_output(f, render_input, privacy, clean_plate_tex, mask, use_solid_core_shader,
-				    use_clean_plate_shader, effective_invert, width, height);
+				    use_clean_plate_shader, use_silhouette_shader, effective_invert, width, height);
 		else
 			draw_texture_srgb(render_input, width, height);
 		gs_blend_state_pop();
@@ -1657,20 +2051,21 @@ void filter_render(void *data, gs_effect_t *)
 			draw_stickers(f, sticker, sticker_faces, width, height);
 	});
 
-	publish_safety_snapshot(f, width, height, now_ns, /*panic=*/false, cover_all, detection_stale,
-				ring_fail_closed, has_static_zones, use_mask || !sticker_faces.empty(), sticker_faces);
+	publish_safety_snapshot(f, width, height, now_ns, /*panic=*/false, /*intrusion=*/false, model_missing,
+				f->pose_fallback_active, cover_all, detection_stale, ring_fail_closed, has_static_zones,
+				use_mask || !sticker_faces.empty(), sticker_faces);
 
 	if (final_tex) {
 		f->output_width = width;
 		f->output_height = height;
 		f->processed_frame = true;
 		draw_texture_srgb(final_tex, width, height);
-	} else if (f->active_settings.fail_closed && use_mask) {
+	} else if ((f->active_settings.fail_closed || model_missing) && use_mask) {
 		draw_solid_fallback(width, height, kOpaqueBlackRgba);
 	} else {
 		if (composite_ready)
 			draw_output(f, render_input, privacy, clean_plate_tex, mask, use_solid_core_shader,
-				    use_clean_plate_shader, effective_invert, width, height);
+				    use_clean_plate_shader, use_silhouette_shader, effective_invert, width, height);
 		else
 			draw_texture_srgb(render_input, width, height);
 		if (has_valid_sticker)
@@ -1683,12 +2078,18 @@ bool mask_type_modified(obs_properties_t *props, obs_property_t *, obs_data_t *s
 	const MaskType type = static_cast<MaskType>(obs_data_get_int(settings, "mask_type"));
 	const bool is_blur_or_px = (type == MaskType::Blur || type == MaskType::Pixelate);
 	const bool has_solid_color = (type == MaskType::Solid || type == MaskType::SolidCore);
-	const bool has_core_thresh = (type == MaskType::SolidCore || type == MaskType::CleanPlate);
+	const bool is_silhouette = (type == MaskType::Silhouette);
+	const bool has_core_thresh =
+		(type == MaskType::SolidCore || type == MaskType::CleanPlate || type == MaskType::Silhouette);
 	const bool is_clean_plate = (type == MaskType::CleanPlate);
 
 	obs_property_set_visible(obs_properties_get(props, "strength"), is_blur_or_px);
 	obs_property_set_visible(obs_properties_get(props, "adaptive_floor"), is_blur_or_px);
 	obs_property_set_visible(obs_properties_get(props, "solid_color"), has_solid_color);
+	obs_property_set_visible(obs_properties_get(props, "silhouette_color"), is_silhouette);
+	obs_property_set_visible(obs_properties_get(props, "rim_color"), is_silhouette);
+	obs_property_set_visible(obs_properties_get(props, "rim_width"), is_silhouette);
+	obs_property_set_visible(obs_properties_get(props, "rim_intensity"), is_silhouette);
 	obs_property_set_visible(obs_properties_get(props, "core_threshold"), has_core_thresh);
 	obs_property_set_visible(obs_properties_get(props, "clean_plate_status"), is_clean_plate);
 	obs_property_set_visible(obs_properties_get(props, "capture_clean_plate"), is_clean_plate);
@@ -1700,6 +2101,59 @@ bool mask_type_modified(obs_properties_t *props, obs_property_t *, obs_data_t *s
 	obs_property_set_visible(obs_properties_get(props, "sticker_offset_y"), is_sticker(type));
 	obs_property_set_visible(obs_properties_get(props, "sticker_rotate"), is_sticker(type));
 	obs_property_set_visible(obs_properties_get(props, "backing_mask"), is_sticker(type));
+	return true;
+}
+
+bool scenario_mode_modified(void *priv, obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	Filter *f = static_cast<Filter *>(priv);
+	const ScenarioMode mode = static_cast<ScenarioMode>(
+		std::clamp<long long>(obs_data_get_int(settings, "scenario_mode"), 0, 3));
+	const bool is_face = (mode == ScenarioMode::FaceMask);
+	const bool is_handcam = (mode == ScenarioMode::HandcamGuard);
+	const bool is_head_seg = (mode == ScenarioMode::HeadSegmentation);
+	const bool is_person_seg = (mode == ScenarioMode::PersonSilhouette);
+
+	const bool keep_hands = obs_data_get_bool(settings, "keep_hands_only");
+	const bool roi_enabled = obs_data_get_bool(settings, "workspace_roi_enabled");
+	const bool intr_latch = obs_data_get_bool(settings, "intrusion_latch");
+	const bool intr_active = f && f->intrusion_latched.load(std::memory_order_acquire);
+
+	obs_property_set_visible(obs_properties_get(props, "pose_fallback"), is_face);
+	obs_property_set_visible(obs_properties_get(props, "keep_hands_only"), is_handcam);
+	obs_property_set_visible(obs_properties_get(props, "hand_dilation"), is_handcam && keep_hands);
+	obs_property_set_visible(obs_properties_get(props, "workspace_roi_enabled"), is_handcam && keep_hands);
+	obs_property_set_visible(obs_properties_get(props, "workspace_roi_x"), is_handcam && keep_hands && roi_enabled);
+	obs_property_set_visible(obs_properties_get(props, "workspace_roi_y"), is_handcam && keep_hands && roi_enabled);
+	obs_property_set_visible(obs_properties_get(props, "workspace_roi_w"), is_handcam && keep_hands && roi_enabled);
+	obs_property_set_visible(obs_properties_get(props, "workspace_roi_h"), is_handcam && keep_hands && roi_enabled);
+	obs_property_set_visible(obs_properties_get(props, "intrusion_latch"), is_handcam);
+	obs_property_set_visible(obs_properties_get(props, "overhead_180_detect"), is_handcam);
+	obs_property_set_visible(obs_properties_get(props, "intrusion_cooldown_ms"), is_handcam && intr_latch);
+	obs_property_set_visible(obs_properties_get(props, "intrusion_unlock"),
+				 (is_handcam && intr_latch) || intr_active);
+
+	obs_property_set_visible(obs_properties_get(props, "head_seg_coverage"), is_head_seg);
+	obs_property_set_visible(obs_properties_get(props, "head_seg_note"), is_head_seg);
+	obs_property_set_visible(obs_properties_get(props, "person_seg_note"), is_person_seg);
+
+	const bool uses_blazeface = is_face || (is_handcam && (intr_latch || !keep_hands));
+	obs_property_set_visible(obs_properties_get(props, "invert"), !(is_handcam && keep_hands));
+	obs_property_set_visible(obs_properties_get(props, "model"), uses_blazeface);
+	obs_property_set_visible(obs_properties_get(props, "confidence"), uses_blazeface);
+	obs_property_set_visible(obs_properties_get(props, "hold_ms"), is_face || (is_handcam && !keep_hands));
+	obs_property_set_visible(obs_properties_get(props, "cover_no_face"), is_face || (is_handcam && !keep_hands));
+	return true;
+}
+
+bool unlock_intrusion_clicked(obs_properties_t *props, obs_property_t *, void *data)
+{
+	if (!data)
+		return false;
+	Filter *f = static_cast<Filter *>(data);
+	request_intrusion_unlock(f);
+	if (obs_property_t *status = obs_properties_get(props, "intrusion_status"))
+		obs_property_set_visible(status, false);
 	return true;
 }
 
@@ -1745,6 +2199,11 @@ bool panic_toggle_clicked(obs_properties_t *props, obs_property_t *property, voi
 		return false;
 	Filter *f = static_cast<Filter *>(data);
 	const bool active = toggle_panic_latch(f);
+	if (!active && f->intrusion_latched.load(std::memory_order_acquire)) {
+		request_intrusion_unlock(f);
+		if (obs_property_t *intr = obs_properties_get(props, "intrusion_status"))
+			obs_property_set_visible(intr, false);
+	}
 	obs_property_set_description(property,
 				     obs_module_text(active ? "PanicBlackout.Disable" : "PanicBlackout.Enable"));
 	if (obs_property_t *status = obs_properties_get(props, "panic_status"))
@@ -1799,10 +2258,107 @@ obs_properties_t *filter_properties(void *data)
 	obs_property_text_set_info_type(panic_status, OBS_TEXT_INFO_WARNING);
 	obs_property_set_visible(panic_status, panic_active);
 
+	const bool intrusion_active = f && f->intrusion_latched.load(std::memory_order_acquire);
+	obs_property_t *intrusion_status = obs_properties_add_text(
+		props, "intrusion_status", obs_module_text("Handcam.IntrusionActive"), OBS_TEXT_INFO);
+	obs_property_text_set_info_type(intrusion_status, OBS_TEXT_INFO_WARNING);
+	obs_property_set_visible(intrusion_status, intrusion_active);
+
+	const bool has_model_err = f && f->worker && f->worker->has_model_error();
+	std::string model_err_text = obs_module_text("ModelStatus.Missing");
+	if (has_model_err) {
+		const std::string detail = f->worker->last_error_message();
+		if (!detail.empty())
+			model_err_text += " (" + detail + ")";
+	}
+	obs_property_t *model_status =
+		obs_properties_add_text(props, "model_status", model_err_text.c_str(), OBS_TEXT_INFO);
+	obs_property_text_set_info_type(model_status, OBS_TEXT_INFO_ERROR);
+	obs_property_set_visible(model_status, has_model_err);
+
 	obs_property_t *panic_button = obs_properties_add_button(
 		props, "panic_toggle",
 		obs_module_text(panic_active ? "PanicBlackout.Disable" : "PanicBlackout.Enable"), panic_toggle_clicked);
 	obs_property_set_long_description(panic_button, obs_module_text("PanicBlackout.Help"));
+
+	obs_property_t *unlock_btn = obs_properties_add_button(
+		props, "intrusion_unlock", obs_module_text("Handcam.UnlockIntrusion"), unlock_intrusion_clicked);
+	obs_property_set_long_description(unlock_btn, obs_module_text("Handcam.UnlockIntrusion.Help"));
+
+	// P2: Scenario Mode Selector & Scenario Options
+	obs_property_t *scenario = obs_properties_add_list(props, "scenario_mode", obs_module_text("ScenarioMode"),
+							   OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(scenario, obs_module_text("ScenarioMode.FaceMask"),
+				  static_cast<long long>(ScenarioMode::FaceMask));
+	obs_property_list_add_int(scenario, obs_module_text("ScenarioMode.HandcamGuard"),
+				  static_cast<long long>(ScenarioMode::HandcamGuard));
+	obs_property_list_add_int(scenario, obs_module_text("ScenarioMode.HeadSegmentation"),
+				  static_cast<long long>(ScenarioMode::HeadSegmentation));
+	obs_property_list_add_int(scenario, obs_module_text("ScenarioMode.PersonSilhouette"),
+				  static_cast<long long>(ScenarioMode::PersonSilhouette));
+	obs_property_set_long_description(scenario, obs_module_text("ScenarioMode.Help"));
+	obs_property_set_modified_callback2(scenario, scenario_mode_modified, f);
+
+	obs_property_t *pose_fb = obs_properties_add_bool(props, "pose_fallback", obs_module_text("PoseFallback"));
+	obs_property_set_long_description(pose_fb, obs_module_text("PoseFallback.Help"));
+
+	obs_property_t *keep_hands =
+		obs_properties_add_bool(props, "keep_hands_only", obs_module_text("Handcam.KeepHandsOnly"));
+	obs_property_set_long_description(keep_hands, obs_module_text("Handcam.KeepHandsOnly.Help"));
+	obs_property_set_modified_callback2(keep_hands, scenario_mode_modified, f);
+
+	obs_property_int_set_suffix(obs_properties_add_int_slider(props, "hand_dilation",
+								  obs_module_text("Handcam.HandDilation"), 5, 50, 1),
+				    " %");
+
+	obs_property_t *roi_en =
+		obs_properties_add_bool(props, "workspace_roi_enabled", obs_module_text("Handcam.WorkspaceRoi"));
+	obs_property_set_long_description(roi_en, obs_module_text("Handcam.WorkspaceRoi.Help"));
+	obs_property_set_modified_callback2(roi_en, scenario_mode_modified, f);
+	obs_property_int_set_suffix(obs_properties_add_int_slider(props, "workspace_roi_x",
+								  obs_module_text("StaticZone.X"), 0, 100, 1),
+				    " %");
+	obs_property_int_set_suffix(obs_properties_add_int_slider(props, "workspace_roi_y",
+								  obs_module_text("StaticZone.Y"), 0, 100, 1),
+				    " %");
+	obs_property_int_set_suffix(obs_properties_add_int_slider(props, "workspace_roi_w",
+								  obs_module_text("StaticZone.W"), 1, 100, 1),
+				    " %");
+	obs_property_int_set_suffix(obs_properties_add_int_slider(props, "workspace_roi_h",
+								  obs_module_text("StaticZone.H"), 1, 100, 1),
+				    " %");
+
+	obs_property_t *intr_prop =
+		obs_properties_add_bool(props, "intrusion_latch", obs_module_text("Handcam.IntrusionLatch"));
+	obs_property_set_long_description(intr_prop, obs_module_text("Handcam.IntrusionLatch.Help"));
+	obs_property_set_modified_callback2(intr_prop, scenario_mode_modified, f);
+
+	obs_property_t *over_180 =
+		obs_properties_add_bool(props, "overhead_180_detect", obs_module_text("Handcam.Overhead180"));
+	obs_property_set_long_description(over_180, obs_module_text("Handcam.Overhead180.Help"));
+
+	obs_property_t *cd_prop = obs_properties_add_int_slider(
+		props, "intrusion_cooldown_ms", obs_module_text("Handcam.IntrusionCooldown"), 0, 30000, 500);
+	obs_property_int_set_suffix(cd_prop, " ms");
+	obs_property_set_long_description(cd_prop, obs_module_text("Handcam.IntrusionCooldown.Help"));
+
+	obs_property_t *head_cov = obs_properties_add_list(props, "head_seg_coverage",
+							   obs_module_text("HeadSeg.Coverage"), OBS_COMBO_TYPE_LIST,
+							   OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(head_cov, obs_module_text("HeadSeg.Coverage.HeadHairFace"),
+				  static_cast<long long>(HeadSegCoverage::HeadHairFace));
+	obs_property_list_add_int(head_cov, obs_module_text("HeadSeg.Coverage.HeadAndSkin"),
+				  static_cast<long long>(HeadSegCoverage::HeadAndSkin));
+	obs_property_list_add_int(head_cov, obs_module_text("HeadSeg.Coverage.FullPerson"),
+				  static_cast<long long>(HeadSegCoverage::FullPerson));
+
+	obs_property_t *head_note =
+		obs_properties_add_text(props, "head_seg_note", obs_module_text("HeadSeg.Note"), OBS_TEXT_INFO);
+	obs_property_text_set_info_type(head_note, OBS_TEXT_INFO_NORMAL);
+
+	obs_property_t *person_note =
+		obs_properties_add_text(props, "person_seg_note", obs_module_text("PersonSilh.Note"), OBS_TEXT_INFO);
+	obs_property_text_set_info_type(person_note, OBS_TEXT_INFO_NORMAL);
 
 	obs_property_t *type = obs_properties_add_list(props, "mask_type", obs_module_text("MaskType"),
 						       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
@@ -1812,6 +2368,8 @@ obs_properties_t *filter_properties(void *data)
 	obs_property_list_add_int(type, obs_module_text("MaskType.Solid"), static_cast<long long>(MaskType::Solid));
 	obs_property_list_add_int(type, obs_module_text("MaskType.SolidCoreFeathered"),
 				  static_cast<long long>(MaskType::SolidCore));
+	obs_property_list_add_int(type, obs_module_text("MaskType.Silhouette"),
+				  static_cast<long long>(MaskType::Silhouette));
 	obs_property_list_add_int(type, obs_module_text("MaskType.CleanPlate"),
 				  static_cast<long long>(MaskType::CleanPlate));
 	obs_property_list_add_int(type, obs_module_text("MaskType.Icon"), static_cast<long long>(MaskType::Icon));
@@ -1827,6 +2385,14 @@ obs_properties_t *filter_properties(void *data)
 		obs_properties_add_bool(props, "adaptive_floor", obs_module_text("AdaptivePrivacyFloor")),
 		obs_module_text("AdaptivePrivacyFloor.Help"));
 	obs_properties_add_color(props, "solid_color", obs_module_text("SolidColor"));
+	obs_properties_add_color(props, "silhouette_color", obs_module_text("SilhouetteColor"));
+	obs_properties_add_color(props, "rim_color", obs_module_text("RimColor"));
+	obs_property_int_set_suffix(obs_properties_add_int_slider(props, "rim_width", obs_module_text("RimWidth"), 0,
+								  20, 1),
+				    " px");
+	obs_property_int_set_suffix(obs_properties_add_int_slider(props, "rim_intensity",
+								  obs_module_text("RimIntensity"), 0, 200, 5),
+				    " %");
 	obs_property_int_set_suffix(obs_properties_add_int_slider(props, "core_threshold",
 								  obs_module_text("CoreThreshold"), 10, 95, 5),
 				    " %");
@@ -1961,10 +2527,30 @@ obs_properties_t *filter_properties(void *data)
 
 void filter_defaults(obs_data_t *settings)
 {
+	// P2 Scenario defaults.
+	obs_data_set_default_int(settings, "scenario_mode", static_cast<long long>(ScenarioMode::FaceMask));
+	obs_data_set_default_bool(settings, "pose_fallback", false);
+	obs_data_set_default_bool(settings, "keep_hands_only", true);
+	obs_data_set_default_int(settings, "hand_dilation", 22);
+	obs_data_set_default_bool(settings, "workspace_roi_enabled", false);
+	obs_data_set_default_int(settings, "workspace_roi_x", 20);
+	obs_data_set_default_int(settings, "workspace_roi_y", 45);
+	obs_data_set_default_int(settings, "workspace_roi_w", 60);
+	obs_data_set_default_int(settings, "workspace_roi_h", 50);
+	obs_data_set_default_bool(settings, "intrusion_latch", true);
+	obs_data_set_default_bool(settings, "overhead_180_detect", true);
+	obs_data_set_default_int(settings, "intrusion_cooldown_ms", 5000);
+	obs_data_set_default_int(settings, "head_seg_coverage",
+				 static_cast<long long>(HeadSegCoverage::HeadHairFace));
+
 	obs_data_set_default_int(settings, "mask_type", static_cast<long long>(MaskType::Blur));
 	obs_data_set_default_int(settings, "strength", 100);
 	obs_data_set_default_bool(settings, "adaptive_floor", true);
 	obs_data_set_default_int(settings, "solid_color", kOpaqueBlackRgba);
+	obs_data_set_default_int(settings, "silhouette_color", kDefaultSilhouetteColor);
+	obs_data_set_default_int(settings, "rim_color", kDefaultRimColor);
+	obs_data_set_default_int(settings, "rim_width", 4);
+	obs_data_set_default_int(settings, "rim_intensity", 120);
 	obs_data_set_default_int(settings, "core_threshold", 45);
 	obs_data_set_default_int(settings, "mask_scale", 100);
 	obs_data_set_default_bool(settings, "invert", false);

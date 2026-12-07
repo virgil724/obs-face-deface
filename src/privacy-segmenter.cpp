@@ -27,6 +27,7 @@ struct SegmenterApi {
 	MpImageFreeFn image_free;
 	MpImageGetWidthFn image_get_width;
 	MpImageGetHeightFn image_get_height;
+	MpImageGetWidthStepFn image_get_width_step;
 	MpImageGetFormatFn image_get_format;
 	MpImageDataUint8Fn image_data_uint8;
 	MpImageDataFloat32Fn image_data_float32;
@@ -87,6 +88,7 @@ const SegmenterApi *load_api(const std::string &dll_path, std::string &error)
 	    !resolve(module, "MpImageFree", api.image_free, error) ||
 	    !resolve(module, "MpImageGetWidth", api.image_get_width, error) ||
 	    !resolve(module, "MpImageGetHeight", api.image_get_height, error) ||
+	    !resolve(module, "MpImageGetWidthStep", api.image_get_width_step, error) ||
 	    !resolve(module, "MpImageGetFormat", api.image_get_format, error) ||
 	    !resolve(module, "MpImageDataUint8", api.image_data_uint8, error) ||
 	    !resolve(module, "MpImageDataFloat32", api.image_data_float32, error) ||
@@ -278,8 +280,14 @@ bool PrivacySegmenter::segment_impl(const uint8_t *rgba, int width, int height, 
 			error = "segmenter returned empty confidence mask";
 			ok = false;
 		} else {
-			std::vector<const float *> planes;
+			struct FloatPlane {
+				const uint8_t *bytes = nullptr;
+				size_t width_step = 0;
+			};
+			std::vector<FloatPlane> planes;
 			planes.reserve(selected_channels.size());
+			const size_t min_row_bytes = static_cast<size_t>(mask_w) * sizeof(float);
+			bool all_packed = true;
 			for (uint32_t ch : selected_channels) {
 				MpImagePtr plane_img = result.confidence_masks[ch];
 				if (api().image_get_width(plane_img) != mask_w ||
@@ -296,7 +304,13 @@ bool PrivacySegmenter::segment_impl(const uint8_t *rgba, int width, int height, 
 					ok = false;
 					break;
 				}
-				planes.push_back(ptr);
+				const int raw_step = api().image_get_width_step(plane_img);
+				const size_t step = (raw_step > 0 && static_cast<size_t>(raw_step) >= min_row_bytes)
+							    ? static_cast<size_t>(raw_step)
+							    : min_row_bytes;
+				if (step != min_row_bytes)
+					all_packed = false;
+				planes.push_back({reinterpret_cast<const uint8_t *>(ptr), step});
 			}
 
 			if (ok) {
@@ -305,23 +319,53 @@ bool PrivacySegmenter::segment_impl(const uint8_t *rgba, int width, int height, 
 				out.data.resize(pixel_count, 0);
 				size_t fg_pixels = 0;
 
-				if (planes.size() == 1) {
-					const float *p0 = planes[0];
+				if (planes.size() == 1 && all_packed) {
+					const float *p0 = reinterpret_cast<const float *>(planes[0].bytes);
 					for (size_t i = 0; i < pixel_count; i++) {
 						const uint8_t v = prob_to_u8(p0[i], options_.binary_threshold);
 						out.data[i] = v;
 						if (v >= 128)
 							fg_pixels++;
 					}
-				} else if (!planes.empty()) {
+				} else if (planes.size() == 1) {
+					const FloatPlane &pl = planes[0];
+					for (int y = 0; y < mask_h; y++) {
+						const float *row = reinterpret_cast<const float *>(
+							pl.bytes + static_cast<size_t>(y) * pl.width_step);
+						uint8_t *dst = out.data.data() + static_cast<size_t>(y) * mask_w;
+						for (int x = 0; x < mask_w; x++) {
+							const uint8_t v = prob_to_u8(row[x], options_.binary_threshold);
+							dst[x] = v;
+							if (v >= 128)
+								fg_pixels++;
+						}
+					}
+				} else if (!planes.empty() && all_packed) {
 					for (size_t i = 0; i < pixel_count; i++) {
 						float sum = 0.0f;
-						for (const float *p : planes)
-							sum += p[i];
+						for (const FloatPlane &pl : planes)
+							sum += reinterpret_cast<const float *>(pl.bytes)[i];
 						const uint8_t v = prob_to_u8(sum, options_.binary_threshold);
 						out.data[i] = v;
 						if (v >= 128)
 							fg_pixels++;
+					}
+				} else if (!planes.empty()) {
+					for (int y = 0; y < mask_h; y++) {
+						uint8_t *dst = out.data.data() + static_cast<size_t>(y) * mask_w;
+						for (int x = 0; x < mask_w; x++) {
+							float sum = 0.0f;
+							for (const FloatPlane &pl : planes) {
+								const float *row = reinterpret_cast<const float *>(
+									pl.bytes +
+									static_cast<size_t>(y) * pl.width_step);
+								sum += row[x];
+							}
+							const uint8_t v = prob_to_u8(sum, options_.binary_threshold);
+							dst[x] = v;
+							if (v >= 128)
+								fg_pixels++;
+						}
 					}
 				}
 				out.foreground_coverage =
@@ -340,20 +384,28 @@ bool PrivacySegmenter::segment_impl(const uint8_t *rgba, int width, int height, 
 			ok = false;
 		} else {
 			const size_t pixel_count = static_cast<size_t>(mask_w) * static_cast<size_t>(mask_h);
+			const int raw_step = api().image_get_width_step(result.category_mask);
+			const size_t step = (raw_step > 0 && static_cast<size_t>(raw_step) >= static_cast<size_t>(mask_w))
+						    ? static_cast<size_t>(raw_step)
+						    : static_cast<size_t>(mask_w);
 			out.width = mask_w;
 			out.height = mask_h;
 			out.data.resize(pixel_count, 0);
 			size_t fg_pixels = 0;
-			for (size_t i = 0; i < pixel_count; i++) {
-				const uint8_t cat = ptr[i];
-				bool active = false;
-				if (options_.mode == SegmentationMode::SelfieLandscape)
-					active = (cat > 0);
-				else if (cat < 32)
-					active = ((options_.multiclass_flags & (1u << cat)) != 0);
-				out.data[i] = active ? 255u : 0u;
-				if (active)
-					fg_pixels++;
+			for (int y = 0; y < mask_h; y++) {
+				const uint8_t *src_row = ptr + static_cast<size_t>(y) * step;
+				uint8_t *dst_row = out.data.data() + static_cast<size_t>(y) * mask_w;
+				for (int x = 0; x < mask_w; x++) {
+					const uint8_t cat = src_row[x];
+					bool active = false;
+					if (options_.mode == SegmentationMode::SelfieLandscape)
+						active = (cat > 0);
+					else if (cat < 32)
+						active = ((options_.multiclass_flags & (1u << cat)) != 0);
+					dst_row[x] = active ? 255u : 0u;
+					if (active)
+						fg_pixels++;
+				}
 			}
 			out.foreground_coverage =
 				pixel_count > 0 ? static_cast<float>(fg_pixels) / static_cast<float>(pixel_count)

@@ -442,6 +442,15 @@ void test_safety_monitor_hub()
 	CHECK(compute_safety_state(kSafetyFlagMotionTrip | kSafetyFlagFailClosed) == SafetyState::FailClosed);
 	CHECK(compute_safety_state(kSafetyFlagFailClosed | kSafetyFlagPanic) == SafetyState::Panic);
 	CHECK(compute_safety_state(kSafetyFlagPanic | kSafetyFlagUnmasked) == SafetyState::Unmasked);
+	// P2 states & flags.
+	CHECK(compute_safety_state(kSafetyFlagLocked | kSafetyFlagPoseFallback) == SafetyState::PoseFallback);
+	CHECK(safety_state_severity(SafetyState::PoseFallback) == SafetySeverity::Warning);
+	CHECK(std::string(safety_state_label(SafetyState::PoseFallback)) == "POSE FALLBACK");
+	CHECK(compute_safety_state(kSafetyFlagFailClosed | kSafetyFlagIntrusionLatched) == SafetyState::IntrusionLatched);
+	CHECK(safety_state_severity(SafetyState::IntrusionLatched) == SafetySeverity::Critical);
+	CHECK(std::string(safety_state_label(SafetyState::IntrusionLatched)) == "INTRUSION LATCHED");
+	CHECK(compute_safety_state(kSafetyFlagModelMissing) == SafetyState::FailClosed);
+	CHECK(compute_safety_state(kSafetyFlagIntrusionLatched | kSafetyFlagPanic) == SafetyState::Panic);
 
 	auto &hub = SafetyMonitorHub::instance();
 	hub.clear();
@@ -449,6 +458,7 @@ void test_safety_monitor_hub()
 
 	FilterSafetySnapshot cam_a;
 	cam_a.instance_name = "Main Cam";
+	cam_a.scenario_label = "HANDCAM GUARD";
 	cam_a.flags = kSafetyFlagLocked | kSafetyFlagStaticZones;
 	cam_a.state = compute_safety_state(cam_a.flags);
 	cam_a.face_count = 1;
@@ -472,6 +482,7 @@ void test_safety_monitor_hub()
 	CHECK(all.size() == 2);
 	CHECK(all[0].instance_name == "Desk Cam"); // sorted deterministically
 	CHECK(all[1].instance_name == "Main Cam");
+	CHECK(all[1].scenario_label == "HANDCAM GUARD");
 	CHECK(SafetyMonitorHub::overall_severity(all) == SafetySeverity::Warning);
 
 	// Stale timeout marks returned snapshots Offline without losing registration.

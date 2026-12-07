@@ -68,10 +68,17 @@ const MediaPipeApi *load_api(const std::string &dll_path, std::string &error)
 	if (loaded)
 		return &api;
 
-	HMODULE module = LoadLibraryExW(to_wide(dll_path).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+	HMODULE module = GetModuleHandleW(L"libmediapipe.dll");
 	if (!module) {
-		error = "cannot load " + dll_path + " (Win32 error " + std::to_string(GetLastError()) + ")";
-		return nullptr;
+		if (dll_path.empty()) {
+			error = "libmediapipe.dll is not loaded and no dll_path was provided";
+			return nullptr;
+		}
+		module = LoadLibraryExW(to_wide(dll_path).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+		if (!module) {
+			error = "cannot load " + dll_path + " (Win32 error " + std::to_string(GetLastError()) + ")";
+			return nullptr;
+		}
 	}
 
 	if (!resolve(module, "MpFaceDetectorCreate", api.face_detector_create, error) ||
@@ -279,16 +286,73 @@ bool DetectionWorker::set_model(const std::string &model_path)
 {
 	{
 		std::lock_guard lock(mutex_);
-		if (model_path == model_path_)
+		if (model_path == scenario_config_.face_model_path && config_changed_ == false &&
+		    !scenario_config_.face_model_path.empty())
 			return false;
-		model_path_ = model_path;
-		model_changed_ = true;
+		scenario_config_.face_model_path = model_path;
+		config_changed_ = true;
 		generation_++;
 		pending_queue_.clear();
 		results_queue_.clear();
 	}
 	wake_.notify_all();
 	return true;
+}
+
+bool DetectionWorker::set_scenario_config(const ScenarioWorkerConfig &config)
+{
+	bool structural_change = false;
+	{
+		std::lock_guard lock(mutex_);
+		const ScenarioWorkerConfig &prev = scenario_config_;
+		const bool mode_changed = (config.mode != prev.mode);
+		const bool face_needed_now = (config.mode == ScenarioMode::FaceMask) ||
+					     (config.mode == ScenarioMode::HandcamGuard &&
+					      (config.intrusion_latch || !config.keep_hands_only));
+		const bool face_needed_prev = (prev.mode == ScenarioMode::FaceMask) ||
+					      (prev.mode == ScenarioMode::HandcamGuard &&
+					       (prev.intrusion_latch || !prev.keep_hands_only));
+		const bool face_changed =
+			(face_needed_now != face_needed_prev) ||
+			(face_needed_now && config.face_model_path != prev.face_model_path);
+
+		const bool pose_needed_now = (config.mode == ScenarioMode::FaceMask && config.pose_fallback);
+		const bool pose_needed_prev = (prev.mode == ScenarioMode::FaceMask && prev.pose_fallback);
+		const bool pose_changed =
+			(pose_needed_now != pose_needed_prev) ||
+			(pose_needed_now && config.pose_model_path != prev.pose_model_path);
+
+		const bool hand_needed_now = (config.mode == ScenarioMode::HandcamGuard && config.keep_hands_only);
+		const bool hand_needed_prev = (prev.mode == ScenarioMode::HandcamGuard && prev.keep_hands_only);
+		const bool hand_changed =
+			(hand_needed_now != hand_needed_prev) ||
+			(hand_needed_now && config.hand_model_path != prev.hand_model_path);
+
+		const bool head_seg_changed = (config.mode == ScenarioMode::HeadSegmentation) &&
+					      (mode_changed || config.head_seg_model_path != prev.head_seg_model_path);
+		const bool person_seg_changed =
+			(config.mode == ScenarioMode::PersonSilhouette) &&
+			(mode_changed || config.person_seg_model_path != prev.person_seg_model_path);
+
+		structural_change = mode_changed || face_changed || pose_changed || hand_changed || head_seg_changed ||
+				    person_seg_changed;
+		scenario_config_ = config;
+		if (structural_change) {
+			config_changed_ = true;
+			generation_++;
+			pending_queue_.clear();
+			results_queue_.clear();
+		}
+	}
+	if (structural_change)
+		wake_.notify_all();
+	return structural_change;
+}
+
+std::string DetectionWorker::last_error_message() const
+{
+	std::lock_guard lock(error_mutex_);
+	return last_error_;
 }
 
 uint64_t DetectionWorker::invalidate()
@@ -343,31 +407,57 @@ bool DetectionWorker::take_result(DetectionBatch &batch)
 
 void DetectionWorker::run()
 {
-	std::unique_ptr<MediaPipeFaceDetector> detector;
+	std::unique_ptr<MediaPipeFaceDetector> face_detector;
+	std::unique_ptr<PoseHeadFallback> pose_fallback;
+	std::unique_ptr<HandKeepMaskDetector> hand_detector;
+	std::unique_ptr<PrivacySegmenter> segmenter;
+
+	std::string loaded_face_model;
+	std::string loaded_pose_model;
+	std::string loaded_hand_model;
+	std::string loaded_seg_model;
+	SegmentationMode loaded_seg_mode = SegmentationMode::SelfieLandscape;
+
+	ScenarioWorkerConfig active_cfg{};
+	bool models_ready = false;
+
 	PendingFrame current;
 	std::vector<FaceDetection> faces;
+	std::vector<FaceDetection> rot_faces;
+	std::vector<PoseHeadRegion> pose_regions;
+	std::vector<HandDetection> prev_hands;
+	std::vector<uint8_t> rotated_buf;
+	uint64_t prev_hands_generation = 0;
 	std::string reported_error;
 
 	const auto report = [&](const std::string &error) {
+		{
+			std::lock_guard lock(error_mutex_);
+			last_error_ = error;
+		}
 		if (error != reported_error) {
 			reported_error = error;
 			log_error_(error);
 		}
 	};
+	const auto clear_error = [&]() {
+		reported_error.clear();
+		std::lock_guard lock(error_mutex_);
+		last_error_.clear();
+	};
 
 	for (;;) {
-		std::string new_model;
-		bool load_model = false;
+		bool reload_models = false;
 		bool run_detection = false;
 		{
 			std::unique_lock lock(mutex_);
-			wake_.wait(lock, [&] { return stopping_ || model_changed_ || !pending_queue_.empty(); });
+			wake_.wait(lock, [&] { return stopping_ || config_changed_ || !pending_queue_.empty(); });
 			if (stopping_)
 				return;
-			if (model_changed_) {
-				new_model = model_path_;
-				load_model = true;
-				model_changed_ = false;
+			active_cfg = scenario_config_;
+			if (config_changed_) {
+				reload_models = true;
+				config_changed_ = false;
 			} else {
 				current = std::move(pending_queue_.front());
 				pending_queue_.pop_front();
@@ -375,50 +465,380 @@ void DetectionWorker::run()
 			}
 		}
 
-		if (load_model) {
-			detector.reset();
-			std::string error;
-			detector = MediaPipeFaceDetector::create(dll_path_, new_model, error);
-			if (detector)
-				reported_error.clear();
+		if (reload_models) {
+			prev_hands.clear();
+			const bool need_face = (active_cfg.mode == ScenarioMode::FaceMask) ||
+					       (active_cfg.mode == ScenarioMode::HandcamGuard &&
+						(active_cfg.intrusion_latch || !active_cfg.keep_hands_only));
+			const bool need_pose = (active_cfg.mode == ScenarioMode::FaceMask && active_cfg.pose_fallback);
+			const bool need_hand =
+				(active_cfg.mode == ScenarioMode::HandcamGuard && active_cfg.keep_hands_only);
+			const bool need_head_seg = (active_cfg.mode == ScenarioMode::HeadSegmentation);
+			const bool need_person_seg = (active_cfg.mode == ScenarioMode::PersonSilhouette);
+			const bool need_seg = need_head_seg || need_person_seg;
+
+			// Release models not needed by the active scenario mode immediately.
+			if (!need_face) {
+				face_detector.reset();
+				loaded_face_model.clear();
+			}
+			if (!need_pose) {
+				pose_fallback.reset();
+				loaded_pose_model.clear();
+			}
+			if (!need_hand) {
+				hand_detector.reset();
+				loaded_hand_model.clear();
+			}
+			if (!need_seg) {
+				segmenter.reset();
+				loaded_seg_model.clear();
+			}
+
+			bool all_ok = true;
+			std::string first_err;
+			const auto record_err = [&](const std::string &err) {
+				all_ok = false;
+				if (first_err.empty())
+					first_err = err;
+			};
+
+			if (need_face && (!face_detector || loaded_face_model != active_cfg.face_model_path)) {
+				face_detector.reset();
+				loaded_face_model.clear();
+				if (active_cfg.face_model_path.empty()) {
+					record_err("face detection model file is missing");
+				} else {
+					std::string err;
+					face_detector =
+						MediaPipeFaceDetector::create(dll_path_, active_cfg.face_model_path, err);
+					if (face_detector)
+						loaded_face_model = active_cfg.face_model_path;
+					else
+						record_err(err);
+				}
+			}
+
+			if (need_pose && (!pose_fallback || loaded_pose_model != active_cfg.pose_model_path)) {
+				pose_fallback.reset();
+				loaded_pose_model.clear();
+				if (active_cfg.pose_model_path.empty()) {
+					record_err("pose_landmarker_lite.task is missing");
+				} else {
+					PoseHeadFallbackOptions opts{};
+					opts.max_poses = 2;
+					opts.head_padding = 1.45f;
+					std::string err;
+					pose_fallback = PoseHeadFallback::create(dll_path_, active_cfg.pose_model_path,
+										 opts, err);
+					if (pose_fallback)
+						loaded_pose_model = active_cfg.pose_model_path;
+					else
+						record_err(err);
+				}
+			}
+
+			if (need_hand && (!hand_detector || loaded_hand_model != active_cfg.hand_model_path)) {
+				hand_detector.reset();
+				loaded_hand_model.clear();
+				if (active_cfg.hand_model_path.empty()) {
+					record_err("hand_landmarker.task is missing");
+				} else {
+					HandKeepMaskOptions opts{};
+					opts.max_hands = 2;
+					opts.mask_width = 160;
+					opts.mask_height = 90;
+					opts.dilation_ratio = active_cfg.hand_dilation_ratio;
+					opts.min_dilation_px = 3.0f;
+					opts.roi_mode = active_cfg.workspace_roi_mode;
+					opts.workspace_roi = active_cfg.workspace_roi;
+					std::string err;
+					hand_detector = HandKeepMaskDetector::create(
+						dll_path_, active_cfg.hand_model_path, opts, err);
+					if (hand_detector)
+						loaded_hand_model = active_cfg.hand_model_path;
+					else
+						record_err(err);
+				}
+			}
+
+			if (need_seg) {
+				const SegmentationMode wanted_seg_mode = need_head_seg
+										 ? SegmentationMode::SelfieMulticlass
+										 : SegmentationMode::SelfieLandscape;
+				const std::string &wanted_seg_path = need_head_seg ? active_cfg.head_seg_model_path
+										   : active_cfg.person_seg_model_path;
+				if (!segmenter || loaded_seg_mode != wanted_seg_mode ||
+				    loaded_seg_model != wanted_seg_path) {
+					segmenter.reset();
+					loaded_seg_model.clear();
+					if (wanted_seg_path.empty()) {
+						record_err(need_head_seg ? "selfie_multiclass_256x256.tflite is missing"
+									 : "selfie_segmenter_landscape.tflite is missing");
+					} else {
+						PrivacySegmenterOptions opts{};
+						opts.mode = wanted_seg_mode;
+						opts.multiclass_flags = active_cfg.multiclass_flags;
+						opts.use_video_mode = false;
+						opts.binary_threshold = 0.0f;
+						std::string err;
+						segmenter = PrivacySegmenter::create(dll_path_, wanted_seg_path, opts,
+										     err);
+						if (segmenter) {
+							loaded_seg_mode = wanted_seg_mode;
+							loaded_seg_model = wanted_seg_path;
+						} else {
+							record_err(err);
+						}
+					}
+				}
+			}
+
+			models_ready = all_ok;
+			model_error_.store(!all_ok, std::memory_order_release);
+			if (all_ok)
+				clear_error();
 			else
-				report(error);
+				report(first_err);
 			continue;
 		}
 
-		if (!run_detection || !detector)
+		if (!run_detection)
 			continue;
 
+		if (!models_ready) {
+			// Emit an explicit fail-closed batch so the filter never silently passes through.
+			std::lock_guard lock(mutex_);
+			if (current.generation != generation_ || config_changed_)
+				continue;
+			if (results_queue_.size() >= kMaxCompletedBatches)
+				results_queue_.pop_front();
+			DetectionBatch batch;
+			batch.capture_ns = current.capture_ns;
+			batch.generation = current.generation;
+			batch.frame_id = current.frame_id;
+			batch.scenario = active_cfg.mode;
+			batch.model_ready = false;
+			results_queue_.push_back(std::move(batch));
+			continue;
+		}
+
+		if (prev_hands_generation != current.generation) {
+			prev_hands.clear();
+			prev_hands_generation = current.generation;
+		}
+
 		const auto start = std::chrono::steady_clock::now();
+		faces.clear();
+		DetectionBatch batch;
+		batch.capture_ns = current.capture_ns;
+		batch.generation = current.generation;
+		batch.frame_id = current.frame_id;
+		batch.scenario = active_cfg.mode;
+		batch.model_ready = true;
+
+		bool ok = true;
 		std::string error;
-		const bool ok =
-			detector->detect(current.pixels.data(), current.width, current.height, faces, error);
+		const float min_confidence = min_confidence_;
+
+		switch (active_cfg.mode) {
+		case ScenarioMode::FaceMask: {
+			if (!face_detector) {
+				ok = false;
+				error = "face detector not initialized";
+				break;
+			}
+			ok = face_detector->detect(current.pixels.data(), current.width, current.height, faces, error);
+			if (!ok)
+				break;
+			faces.erase(std::remove_if(faces.begin(), faces.end(),
+						   [&](const FaceDetection &face) {
+							   return face.score < min_confidence;
+						   }),
+				    faces.end());
+
+			// Conditional PoseHeadFallback: invoked ONLY when BlazeFace drops
+			// (0 faces) or max confidence is marginal / high side-profile risk.
+			if (active_cfg.pose_fallback && pose_fallback) {
+				float max_score = 0.0f;
+				float max_risk = 0.0f;
+				for (const FaceDetection &d : faces) {
+					max_score = std::max(max_score, d.score);
+					max_risk = std::max(max_risk, d.profile_risk);
+				}
+				const float fallback_threshold = std::clamp(min_confidence + 0.15f, 0.45f, 0.85f);
+				if (faces.empty() || max_score < fallback_threshold || max_risk >= 0.70f) {
+					pose_regions.clear();
+					std::string pose_err;
+					if (pose_fallback->detect_heads(current.pixels.data(), current.width,
+									current.height, pose_regions, pose_err)) {
+						if (!pose_regions.empty()) {
+							batch.pose_fallback_used = true;
+							for (const PoseHeadRegion &r : pose_regions) {
+								bool merged = false;
+								for (FaceDetection &d : faces) {
+									const float dist = std::hypot(d.cx - r.cx,
+												      d.cy - r.cy);
+									const float span = std::max({d.width, d.height,
+												     r.width, r.height});
+									if (dist < 0.65f * span) {
+										const float x0 = std::min(
+											d.cx - 0.5f * d.width,
+											r.cx - 0.5f * r.width);
+										const float y0 = std::min(
+											d.cy - 0.5f * d.height,
+											r.cy - 0.5f * r.height);
+										const float x1 = std::max(
+											d.cx + 0.5f * d.width,
+											r.cx + 0.5f * r.width);
+										const float y1 = std::max(
+											d.cy + 0.5f * d.height,
+											r.cy + 0.5f * r.height);
+										d.cx = 0.5f * (x0 + x1);
+										d.cy = 0.5f * (y0 + y1);
+										d.width = x1 - x0;
+										d.height = y1 - y0;
+										merged = true;
+										break;
+									}
+								}
+								if (!merged) {
+									FaceDetection synthetic{};
+									synthetic.cx = r.cx;
+									synthetic.cy = r.cy;
+									synthetic.width = r.width;
+									synthetic.height = r.height;
+									synthetic.score =
+										std::max(r.confidence, min_confidence);
+									synthetic.angle = 0.0f;
+									synthetic.profile_risk = 0.35f;
+									faces.push_back(synthetic);
+								}
+							}
+						}
+					} else {
+						report(pose_err);
+					}
+				}
+			}
+			break;
+		}
+
+		case ScenarioMode::HandcamGuard: {
+			if (active_cfg.keep_hands_only) {
+				if (!hand_detector) {
+					ok = false;
+					error = "hand landmarker not initialized";
+					break;
+				}
+				hand_detector->set_dilation(active_cfg.hand_dilation_ratio, 3.0f);
+				hand_detector->set_workspace_roi(active_cfg.workspace_roi_mode,
+								 active_cfg.workspace_roi);
+				HandKeepMaskResult hand_res{};
+				ok = hand_detector->detect(current.pixels.data(), current.width, current.height,
+							   hand_res, error);
+				if (!ok)
+					break;
+
+				// 1-frame temporal hand union prevents brief flicker during fast hand motion
+				// while remaining strictly fail-closed once hands leave frame.
+				if (!prev_hands.empty()) {
+					std::vector<HandDetection> union_hands = hand_res.hands;
+					union_hands.insert(union_hands.end(), prev_hands.begin(), prev_hands.end());
+					rasterize_hand_keep_mask(union_hands, hand_res.mask_width, hand_res.mask_height,
+								 active_cfg.hand_dilation_ratio, 3.0f,
+								 active_cfg.workspace_roi_mode,
+								 active_cfg.workspace_roi, hand_res.keep_mask);
+				}
+				prev_hands = std::move(hand_res.hands);
+				batch.mask_kind = RasterMaskKind::KeepMask;
+				batch.mask_width = hand_res.mask_width;
+				batch.mask_height = hand_res.mask_height;
+				batch.raster_mask = std::move(hand_res.keep_mask);
+			}
+
+			if (active_cfg.intrusion_latch || !active_cfg.keep_hands_only) {
+				if (!face_detector) {
+					ok = false;
+					error = "face detector not initialized for HandcamGuard";
+					break;
+				}
+				ok = face_detector->detect(current.pixels.data(), current.width, current.height, faces,
+							   error);
+				if (!ok)
+					break;
+				faces.erase(std::remove_if(faces.begin(), faces.end(),
+							   [&](const FaceDetection &face) {
+								   return face.score < min_confidence;
+							   }),
+					    faces.end());
+
+				// Overhead 180-degree rotated pass catches faces leaning under a top-down cam.
+				// In intrusion-latch mode, skip the 180 pass if upright already caught a face.
+				if (active_cfg.overhead_180_detect && (!active_cfg.intrusion_latch || faces.empty())) {
+					const size_t byte_count = static_cast<size_t>(current.width) *
+								  static_cast<size_t>(current.height) * 4u;
+					rotated_buf.resize(byte_count);
+					rotate_rgba_180(current.pixels.data(), current.width, current.height, 0,
+							rotated_buf.data());
+					rot_faces.clear();
+					if (face_detector->detect(rotated_buf.data(), current.width, current.height,
+								  rot_faces, error)) {
+						for (FaceDetection &rf : rot_faces) {
+							if (rf.score < min_confidence)
+								continue;
+							map_box_from_rotated_180(rf.cx, rf.cy, rf.angle);
+							faces.push_back(rf);
+						}
+					} else {
+						ok = false;
+						break;
+					}
+				}
+
+				if (active_cfg.intrusion_latch && !faces.empty())
+					batch.intrusion_detected = true;
+			}
+			break;
+		}
+
+		case ScenarioMode::HeadSegmentation:
+		case ScenarioMode::PersonSilhouette: {
+			if (!segmenter) {
+				ok = false;
+				error = "privacy segmenter not initialized";
+				break;
+			}
+			if (active_cfg.mode == ScenarioMode::HeadSegmentation)
+				segmenter->set_multiclass_flags(active_cfg.multiclass_flags);
+			SegmentationMask seg_mask{};
+			ok = segmenter->segment(current.pixels.data(), current.width, current.height, seg_mask, error);
+			if (!ok)
+				break;
+			batch.mask_kind = RasterMaskKind::ObscureMask;
+			batch.mask_width = seg_mask.width;
+			batch.mask_height = seg_mask.height;
+			batch.raster_mask = std::move(seg_mask.data);
+			break;
+		}
+		}
+
 		const auto elapsed = std::chrono::steady_clock::now() - start;
 		if (!ok) {
 			report(error);
 			continue;
 		}
 		const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
-		const float inference_ms = static_cast<float>(elapsed_ns) / 1e6f;
+		batch.inference_ms = static_cast<float>(elapsed_ns) / 1e6f;
 		detect_count_++;
 		detect_total_ns_ += elapsed_ns;
-
-		const float min_confidence = min_confidence_;
-		faces.erase(std::remove_if(faces.begin(), faces.end(),
-					   [&](const FaceDetection &face) { return face.score < min_confidence; }),
-			    faces.end());
+		batch.faces = faces;
 
 		std::lock_guard lock(mutex_);
-		if (current.generation != generation_ || model_changed_)
+		if (current.generation != generation_ || config_changed_)
 			continue;
 		if (results_queue_.size() >= kMaxCompletedBatches)
 			results_queue_.pop_front();
-		DetectionBatch batch;
-		batch.capture_ns = current.capture_ns;
-		batch.generation = current.generation;
-		batch.frame_id = current.frame_id;
-		batch.inference_ms = inference_ms;
-		batch.faces = faces;
 		results_queue_.push_back(std::move(batch));
 	}
 }

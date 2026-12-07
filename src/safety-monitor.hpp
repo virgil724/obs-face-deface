@@ -38,6 +38,8 @@ enum class SafetyState : uint8_t {
 	FailClosed = 5,
 	Panic = 6,
 	Unmasked = 7,
+	IntrusionLatched = 8,
+	PoseFallback = 9,
 };
 
 enum SafetyFlag : uint32_t {
@@ -51,10 +53,14 @@ enum SafetyFlag : uint32_t {
 	kSafetyFlagEdgeWarning = 1u << 6,
 	kSafetyFlagVramClamped = 1u << 7,
 	kSafetyFlagStaticZones = 1u << 8,
+	kSafetyFlagIntrusionLatched = 1u << 9,
+	kSafetyFlagPoseFallback = 1u << 10,
+	kSafetyFlagModelMissing = 1u << 11,
 };
 
 struct FilterSafetySnapshot {
 	std::string instance_name;
+	std::string scenario_label = "FACE MASK";
 	SafetyState state = SafetyState::Offline;
 	uint32_t flags = kSafetyFlagNone;
 	uint32_t face_count = 0;
@@ -75,10 +81,14 @@ inline SafetyState compute_safety_state(uint32_t flags)
 		return SafetyState::Unmasked;
 	if ((flags & kSafetyFlagPanic) != 0u)
 		return SafetyState::Panic;
-	if ((flags & kSafetyFlagFailClosed) != 0u)
+	if ((flags & kSafetyFlagIntrusionLatched) != 0u)
+		return SafetyState::IntrusionLatched;
+	if ((flags & (kSafetyFlagFailClosed | kSafetyFlagModelMissing)) != 0u)
 		return SafetyState::FailClosed;
 	if ((flags & kSafetyFlagMotionTrip) != 0u)
 		return SafetyState::MotionTrip;
+	if ((flags & kSafetyFlagPoseFallback) != 0u)
+		return SafetyState::PoseFallback;
 	if ((flags & kSafetyFlagLowConfidence) != 0u)
 		return SafetyState::LowConfidence;
 	if ((flags & kSafetyFlagEdgeWarning) != 0u)
@@ -95,9 +105,11 @@ inline SafetySeverity safety_state_severity(SafetyState state)
 		return SafetySeverity::Safe;
 	case SafetyState::EdgeWarning:
 	case SafetyState::LowConfidence:
+	case SafetyState::PoseFallback:
 		return SafetySeverity::Warning;
 	case SafetyState::MotionTrip:
 	case SafetyState::FailClosed:
+	case SafetyState::IntrusionLatched:
 	case SafetyState::Panic:
 	case SafetyState::Unmasked:
 		return SafetySeverity::Critical;
@@ -116,10 +128,14 @@ inline const char *safety_state_label(SafetyState state)
 		return "EDGE WARN";
 	case SafetyState::LowConfidence:
 		return "LOW CONF";
+	case SafetyState::PoseFallback:
+		return "POSE FALLBACK";
 	case SafetyState::MotionTrip:
 		return "MOTION TRIP";
 	case SafetyState::FailClosed:
 		return "FAIL-CLOSED";
+	case SafetyState::IntrusionLatched:
+		return "INTRUSION LATCHED";
 	case SafetyState::Panic:
 		return "PANIC";
 	case SafetyState::Unmasked:

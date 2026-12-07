@@ -8,6 +8,9 @@
 
 #pragma once
 
+#include "hand-pose-guard.hpp"
+#include "privacy-segmenter.hpp"
+
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -50,12 +53,61 @@ float compute_profile_risk(const std::array<FaceKeypoint, kBlazeFaceKeypointCoun
 			   uint32_t keypoint_count = static_cast<uint32_t>(kBlazeFaceKeypointCount),
 			   float frame_width = 1.0f, float frame_height = 1.0f);
 
+enum class ScenarioMode : int {
+	FaceMask = 0,
+	HandcamGuard = 1,
+	HeadSegmentation = 2,
+	PersonSilhouette = 3,
+};
+
+enum class RasterMaskKind : uint8_t {
+	None = 0,
+	// 255 = obscure/mask, 0 = keep visible (HeadSegmentation / PersonSilhouette).
+	ObscureMask = 1,
+	// 255 = keep visible (hands / workspace ROI), 0 = obscure (HandcamGuard).
+	KeepMask = 2,
+};
+
+struct ScenarioWorkerConfig {
+	ScenarioMode mode = ScenarioMode::FaceMask;
+
+	std::string face_model_path;
+	std::string pose_model_path;
+	std::string hand_model_path;
+	std::string head_seg_model_path;
+	std::string person_seg_model_path;
+
+	// FaceMask mode: conditional pose head/neck fallback.
+	bool pose_fallback = false;
+
+	// HandcamGuard mode options.
+	bool keep_hands_only = true;
+	bool intrusion_latch = true;
+	bool overhead_180_detect = true;
+	float hand_dilation_ratio = 0.22f;
+	WorkspaceRoiMode workspace_roi_mode = WorkspaceRoiMode::None;
+	NormalizedBox workspace_roi{};
+
+	// HeadSegmentation mode options.
+	uint32_t multiclass_flags = MulticlassMaskFlags::kHeadHairFace;
+};
+
 struct DetectionBatch {
 	uint64_t capture_ns = 0;
 	uint64_t generation = 0;
 	uint64_t frame_id = 0;
 	float inference_ms = 0.0f;
 	std::vector<FaceDetection> faces;
+
+	// P2 multi-scenario telemetry & raster mask output.
+	ScenarioMode scenario = ScenarioMode::FaceMask;
+	bool model_ready = true;
+	bool pose_fallback_used = false;
+	bool intrusion_detected = false;
+	RasterMaskKind mask_kind = RasterMaskKind::None;
+	int mask_width = 0;
+	int mask_height = 0;
+	std::vector<uint8_t> raster_mask;
 };
 
 class MediaPipeFaceDetector {
@@ -92,7 +144,17 @@ public:
 	// The detector is (re)created on the worker thread, so this never blocks.
 	// Returns true when the model path actually changed (which also invalidates in-flight frames).
 	bool set_model(const std::string &model_path);
+
+	// Configures the active P2 scenario mode, model paths, and runtime parameters.
+	// Returns true when the scenario mode or required primary model(s) changed
+	// (invalidating in-flight frames so the filter latches fail-closed).
+	bool set_scenario_config(const ScenarioWorkerConfig &config);
+
 	void set_min_confidence(float value) { min_confidence_ = value; }
+
+	// True when the active scenario is missing a required model or failed to initialize it.
+	bool has_model_error() const { return model_error_.load(std::memory_order_acquire); }
+	std::string last_error_message() const;
 
 	// Drops pending/ready frames and advances the generation epoch so in-flight
 	// pre-transition detections are discarded. Returns the new generation id.
@@ -128,14 +190,17 @@ private:
 		uint64_t frame_id = 0;
 	};
 
-	std::string model_path_;
-	bool model_changed_ = false;
+	ScenarioWorkerConfig scenario_config_{};
+	bool config_changed_ = false;
 	uint64_t generation_ = 1;
 
 	std::deque<PendingFrame> pending_queue_;
 	std::deque<DetectionBatch> results_queue_;
 
 	std::atomic<float> min_confidence_{0.5f};
+	std::atomic<bool> model_error_{false};
+	mutable std::mutex error_mutex_;
+	std::string last_error_;
 	std::atomic<uint64_t> detect_count_{0};
 	std::atomic<uint64_t> detect_total_ns_{0};
 };

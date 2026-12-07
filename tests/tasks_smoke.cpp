@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -343,6 +344,16 @@ int run_live_smoke(const std::string &dll_path, const std::string &models_dir)
 			return 1;
 		std::printf("[bench] SelfieMulticlass (256x144 -> %dx%d): avg %.2f ms, best %.2f ms, max %.2f ms\n",
 			    mask.width, mask.height, s_avg, s_best, s_worst);
+
+		// Verify non-4-aligned odd width respects MpImageGetWidthStep without crash/overrun.
+		const std::vector<uint8_t> odd_frame = make_synthetic_frame(255, 143);
+		SegmentationMask odd_mask{};
+		if (!seg->segment(odd_frame.data(), 255, 143, odd_mask, error)) {
+			std::fprintf(stderr, "SelfieMulticlass odd-width error: %s\n", error.c_str());
+			return 1;
+		}
+		CHECK(odd_mask.width == 255 && odd_mask.height == 143);
+		CHECK(odd_mask.data.size() == 255u * 143u);
 	}
 
 	// 2. SelfieLandscape (passing empty dll_path to prove reuse of already-loaded libmediapipe.dll)
@@ -491,6 +502,84 @@ int run_live_smoke(const std::string &dll_path, const std::string &models_dir)
 		std::printf("[bench] PoseHeadFallback (create %.1f ms, 640x360): avg %.2f ms, best %.2f ms, "
 			    "max %.2f ms (regions=%zu)\n",
 			    create_ms, avg, best, worst, regions.size());
+	}
+
+	// 5. Multi-scenario DetectionWorker end-to-end verification (fail-closed + all 4 modes).
+	{
+		DetectionWorker worker(dll_path, [](const std::string &) {});
+		auto submit_and_wait = [&](const std::vector<uint8_t> &img, int w, int h, uint64_t ts,
+					   DetectionBatch &out) -> bool {
+			worker.submit(img.data(), w, h, static_cast<uint32_t>(w * 4), ts);
+			for (int attempt = 0; attempt < 400; ++attempt) {
+				if (worker.take_result(out))
+					return true;
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			return false;
+		};
+
+		// 5a. Missing model MUST fail closed (model_ready == false, has_model_error == true).
+		ScenarioWorkerConfig bad_cfg{};
+		bad_cfg.mode = ScenarioMode::PersonSilhouette;
+		bad_cfg.person_seg_model_path = join_path(models_dir, "does_not_exist.tflite");
+		worker.set_scenario_config(bad_cfg);
+		DetectionBatch batch{};
+		CHECK(submit_and_wait(frame, kWidth, kHeight, 1000000ULL, batch));
+		CHECK(!batch.model_ready);
+		CHECK(worker.has_model_error());
+
+		// 5b. HandcamGuard with KeepHandsOnly + Workspace ROI + Overhead 180 intrusion detection.
+		ScenarioWorkerConfig hand_cfg{};
+		hand_cfg.mode = ScenarioMode::HandcamGuard;
+		hand_cfg.face_model_path = join_path(models_dir, "blaze_face_full_range.tflite");
+		hand_cfg.hand_model_path = join_path(models_dir, "hand_landmarker.task");
+		hand_cfg.keep_hands_only = true;
+		hand_cfg.intrusion_latch = true;
+		hand_cfg.overhead_180_detect = true;
+		hand_cfg.workspace_roi_mode = WorkspaceRoiMode::Union;
+		hand_cfg.workspace_roi = {0.20f, 0.45f, 0.60f, 0.50f};
+		worker.set_scenario_config(hand_cfg);
+		CHECK(submit_and_wait(frame, kWidth, kHeight, 2000000ULL, batch));
+		CHECK(batch.model_ready);
+		CHECK(!worker.has_model_error());
+		CHECK(batch.mask_kind == RasterMaskKind::KeepMask);
+		CHECK(batch.mask_width == 160 && batch.mask_height == 90);
+		CHECK(batch.raster_mask.size() == 160u * 90u);
+
+		// 5c. HeadSegmentation (256x144 async multiclass).
+		const std::vector<uint8_t> small_frame = make_synthetic_frame(256, 144);
+		ScenarioWorkerConfig head_cfg{};
+		head_cfg.mode = ScenarioMode::HeadSegmentation;
+		head_cfg.head_seg_model_path = join_path(models_dir, "selfie_multiclass_256x256.tflite");
+		head_cfg.multiclass_flags = MulticlassMaskFlags::kHeadHairFace;
+		worker.set_scenario_config(head_cfg);
+		CHECK(submit_and_wait(small_frame, 256, 144, 3000000ULL, batch));
+		CHECK(batch.model_ready);
+		CHECK(batch.mask_kind == RasterMaskKind::ObscureMask);
+		CHECK(batch.mask_width == 256 && batch.mask_height == 144);
+
+		// 5d. PersonSilhouette (640x360 fast landscape).
+		ScenarioWorkerConfig silh_cfg{};
+		silh_cfg.mode = ScenarioMode::PersonSilhouette;
+		silh_cfg.person_seg_model_path = join_path(models_dir, "selfie_segmenter_landscape.tflite");
+		worker.set_scenario_config(silh_cfg);
+		CHECK(submit_and_wait(frame, kWidth, kHeight, 4000000ULL, batch));
+		CHECK(batch.model_ready);
+		CHECK(batch.mask_kind == RasterMaskKind::ObscureMask);
+		CHECK(batch.mask_width == kWidth && batch.mask_height == kHeight);
+
+		// 5e. FaceMask with conditional PoseHeadFallback enabled.
+		ScenarioWorkerConfig face_cfg{};
+		face_cfg.mode = ScenarioMode::FaceMask;
+		face_cfg.face_model_path = join_path(models_dir, "blaze_face_full_range.tflite");
+		face_cfg.pose_model_path = join_path(models_dir, "pose_landmarker_lite.task");
+		face_cfg.pose_fallback = true;
+		worker.set_scenario_config(face_cfg);
+		CHECK(submit_and_wait(frame, kWidth, kHeight, 5000000ULL, batch));
+		CHECK(batch.model_ready);
+		CHECK(batch.mask_kind == RasterMaskKind::None);
+
+		std::printf("[check] DetectionWorker multi-scenario & fail-closed OK\n");
 	}
 
 	return g_failures == 0 ? 0 : 1;

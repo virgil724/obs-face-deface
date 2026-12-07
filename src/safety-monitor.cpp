@@ -320,35 +320,42 @@ void draw_filter_tile(HudRenderer &hud, float x, float y, float w, float h, cons
 	hud.text(inner_x, y + pad, font_md, s.instance_name, kColText, max_name_chars);
 
 	hud.rect(badge_x, y + pad - 2.0f, badge_w, badge_h, state_col);
-	hud.text(badge_x + badge_pad_x, y + pad + 1.0f, font_sm, badge, kColText, 16);
+	hud.text(badge_x + badge_pad_x, y + pad + 1.0f, font_sm, badge, kColText, 20);
 
-	// Resolution & mask status line.
-	char meta_buf[64];
-	std::snprintf(meta_buf, sizeof(meta_buf), "%uX%u  FACES:%u  %s", s.frame_width, s.frame_height, s.face_count,
-		      s.mask_active ? "MASK ON" : "MASK IDLE");
+	// Scenario mode, resolution & mask status line.
+	const std::string mode_str = s.scenario_label.empty() ? "FACE MASK" : s.scenario_label;
+	char meta_buf[96];
+	std::snprintf(meta_buf, sizeof(meta_buf), "%s  %uX%u  F:%u  %s", mode_str.c_str(), s.frame_width,
+		      s.frame_height, s.face_count,
+		      (s.flags & kSafetyFlagModelMissing) ? "MODEL ERR" : (s.mask_active ? "MASK ON" : "MASK IDLE"));
 	const float meta_y = y + pad + 10.0f * font_md;
-	hud.text(inner_x, meta_y, font_sm, meta_buf, kColTextDim, 40);
+	hud.text(inner_x, meta_y, font_sm, meta_buf, kColTextDim, 48);
 
-	// 6 status flag LEDs: LCK, PAN, MOT, FCL, EDG, ZON.
+	// 8 status flag LEDs: LCK, PAN, INT, POS, MOT, FCL, EDG, ZON.
 	struct LedSpec {
 		const char *label;
 		uint32_t flag;
 		ColorRgba active_color;
 	};
-	const LedSpec leds[6] = {
-		{"LCK", kSafetyFlagLocked, kColSafe},     {"PAN", kSafetyFlagPanic, kColCrit},
-		{"MOT", kSafetyFlagMotionTrip, kColCrit}, {"FCL", kSafetyFlagFailClosed, kColCrit},
-		{"EDG", kSafetyFlagEdgeWarning, kColWarn}, {"ZON", kSafetyFlagStaticZones, kColAccent},
+	const LedSpec leds[8] = {
+		{"LCK", kSafetyFlagLocked, kColSafe},
+		{"PAN", kSafetyFlagPanic, kColCrit},
+		{"INT", kSafetyFlagIntrusionLatched, kColCrit},
+		{"POS", kSafetyFlagPoseFallback, kColWarn},
+		{"MOT", kSafetyFlagMotionTrip, kColCrit},
+		{"FCL", kSafetyFlagFailClosed | kSafetyFlagModelMissing, kColCrit},
+		{"EDG", kSafetyFlagEdgeWarning, kColWarn},
+		{"ZON", kSafetyFlagStaticZones, kColAccent},
 	};
 	const float led_y = meta_y + 10.0f * font_sm;
-	const float led_gap = 4.0f;
-	const float led_w = std::max(10.0f, (inner_w - 5.0f * led_gap) / 6.0f);
+	const float led_gap = 3.0f;
+	const float led_w = std::max(10.0f, (inner_w - 7.0f * led_gap) / 8.0f);
 	const float led_h = std::max(12.0f, 7.0f * font_sm + 6.0f);
-	for (int i = 0; i < 6; ++i) {
+	for (int i = 0; i < 8; ++i) {
 		const float lx = inner_x + static_cast<float>(i) * (led_w + led_gap);
 		const bool lit = (s.flags & leds[i].flag) != 0u && s.state != SafetyState::Offline;
 		hud.rect(lx, led_y, led_w, led_h, lit ? leds[i].active_color : kColLedOff);
-		hud.text(lx + 3.0f, led_y + 3.0f, font_sm, leds[i].label, lit ? kColText : kColTextDim, 4);
+		hud.text(lx + 2.0f, led_y + 3.0f, font_sm, leds[i].label, lit ? kColText : kColTextDim, 3);
 	}
 
 	// Telemetry meters stacked cleanly in the remaining vertical space.

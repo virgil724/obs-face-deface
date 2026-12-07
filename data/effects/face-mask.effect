@@ -29,6 +29,17 @@ uniform float has_static_mask_tex;       // StaticZonesUnion: 1.0 when static_ma
 uniform float static_mask_use_alpha;     // StaticZonesUnion: 1.0 reads .a, 0.0 reads Rec.601 luma.
 uniform float static_mask_threshold;     // StaticZonesUnion: normalized cutoff [0..1].
 uniform float static_mask_invert;        // StaticZonesUnion: 1.0 inverts static_mask_tex polarity.
+uniform float invert_dynamic;            // StaticZonesUnion: 1.0 inverts dynamic mask before unioning static zones.
+
+// P2 raster mask preparation & stylized silhouette + neon rim glow.
+uniform texture2d raster_mask_tex;       // RasterMaskPrepare: R8 segmentation or hand keep-mask.
+uniform float2 raster_mask_texel;        // RasterMaskPrepare: 1.0 / raster_mask_size.
+uniform float raster_mask_invert_src;    // RasterMaskPrepare: 1.0 for HandKeepMask (255=keep), 0.0 for ObscureMask.
+uniform float raster_mask_dilate;        // RasterMaskPrepare: dilation/feather radius in raster mask texels.
+uniform float4 silhouette_color;         // SilhouetteComposite: opaque interior silhouette fill RGBA (sRGB-matched).
+uniform float4 rim_color;                // SilhouetteComposite: neon rim glow RGBA (sRGB-matched).
+uniform float rim_width;                 // SilhouetteComposite: Sobel step width in output pixels.
+uniform float rim_intensity;             // SilhouetteComposite: neon rim glow strength [0..2].
 
 sampler_state linear_clamp {
 	Filter   = Linear;
@@ -159,6 +170,7 @@ float4 PSCleanPlateComposite(VertData v_in) : TARGET
 float4 PSStaticZonesUnion(VertData v_in) : TARGET
 {
 	float dyn = mask.Sample(linear_clamp, v_in.uv).r;
+	dyn = lerp(dyn, 1.0 - dyn, saturate(invert_dynamic));
 
 	float z = sample_zone_rect(v_in.uv, zone_rect_0);
 	z = max(z, sample_zone_rect(v_in.uv, zone_rect_1));
@@ -176,6 +188,80 @@ float4 PSStaticZonesUnion(VertData v_in) : TARGET
 
 	float m = max(dyn, max(z, tex_m));
 	return float4(m, m, m, m);
+}
+
+float sample_raster_obscure(float2 uv)
+{
+	float v = raster_mask_tex.Sample(linear_clamp, uv).r;
+	return lerp(v, 1.0 - v, saturate(raster_mask_invert_src));
+}
+
+float4 PSRasterMaskPrepare(VertData v_in) : TARGET
+{
+	float c = sample_raster_obscure(v_in.uv);
+	float m = c;
+	if (raster_mask_dilate > 0.01) {
+		float2 d = raster_mask_texel * raster_mask_dilate;
+		float2 o1 = float2(d.x, 0.0);
+		float2 o2 = float2(0.0, d.y);
+		float2 o3 = d * 0.70710678;
+		float2 o4 = float2(d.x, -d.y) * 0.70710678;
+
+		float s0 = sample_raster_obscure(v_in.uv + o1);
+		float s1 = sample_raster_obscure(v_in.uv - o1);
+		float s2 = sample_raster_obscure(v_in.uv + o2);
+		float s3 = sample_raster_obscure(v_in.uv - o2);
+		float s4 = sample_raster_obscure(v_in.uv + o3);
+		float s5 = sample_raster_obscure(v_in.uv - o3);
+		float s6 = sample_raster_obscure(v_in.uv + o4);
+		float s7 = sample_raster_obscure(v_in.uv - o4);
+
+		float ring_max = max(max(max(s0, s1), max(s2, s3)), max(max(s4, s5), max(s6, s7)));
+		float ring_avg = (s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7) * 0.125;
+		float dilated = lerp(max(c, ring_max), (c * 2.0 + ring_avg * 6.0) * 0.125, 0.35);
+		float smoothed = c * 0.4 + ring_avg * 0.6;
+		m = lerp(dilated, smoothed, saturate(raster_mask_invert_src));
+	}
+	m = saturate(m);
+	return float4(m, m, m, m);
+}
+
+float sample_effective_mask(float2 uv)
+{
+	float m = mask.Sample(linear_clamp, uv).r;
+	return lerp(m, 1.0 - m, invert);
+}
+
+float4 PSSilhouetteComposite(VertData v_in) : TARGET
+{
+	float4 src = image.Sample(linear_clamp, v_in.uv);
+	float m = sample_effective_mask(v_in.uv);
+
+	float thresh = clamp(core_threshold, 0.05, 0.99);
+	float fill_factor = (m >= thresh) ? 1.0 : smoothstep(0.0, thresh, m);
+	float3 base_rgb = lerp(src.rgb, silhouette_color.rgb, fill_factor);
+
+	float rim = 0.0;
+	if (rim_width > 0.01 && rim_intensity > 0.001) {
+		float2 step_uv = rim_width / max(image_size, float2(1.0, 1.0));
+		float tl = sample_effective_mask(v_in.uv + float2(-step_uv.x, -step_uv.y));
+		float tc = sample_effective_mask(v_in.uv + float2(0.0, -step_uv.y));
+		float tr = sample_effective_mask(v_in.uv + float2(step_uv.x, -step_uv.y));
+		float ml = sample_effective_mask(v_in.uv + float2(-step_uv.x, 0.0));
+		float mr = sample_effective_mask(v_in.uv + float2(step_uv.x, 0.0));
+		float bl = sample_effective_mask(v_in.uv + float2(-step_uv.x, step_uv.y));
+		float bc = sample_effective_mask(v_in.uv + float2(0.0, step_uv.y));
+		float br = sample_effective_mask(v_in.uv + float2(step_uv.x, step_uv.y));
+
+		float gx = -tl - 2.0 * ml - bl + tr + 2.0 * mr + br;
+		float gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
+		float grad = saturate(length(float2(gx, gy)) * 0.5);
+		float edge_band = saturate(4.0 * fill_factor * (1.0 - fill_factor));
+		rim = saturate(max(grad, edge_band * 0.85)) * max(rim_intensity, 0.0);
+	}
+
+	float3 out_rgb = lerp(base_rgb, rim_color.rgb, saturate(rim)) + rim_color.rgb * (rim * 0.35);
+	return float4(saturate(out_rgb), src.a);
 }
 
 technique Downsample
@@ -256,5 +342,23 @@ technique StaticZonesUnion
 	{
 		vertex_shader = VSDefault(v_in);
 		pixel_shader = PSStaticZonesUnion(v_in);
+	}
+}
+
+technique RasterMaskPrepare
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSRasterMaskPrepare(v_in);
+	}
+}
+
+technique SilhouetteComposite
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSSilhouetteComposite(v_in);
 	}
 }

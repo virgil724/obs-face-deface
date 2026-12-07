@@ -4,6 +4,7 @@
 //   - LookaheadRing & LookaheadSlotPool
 //   - SafetyMonitorHub
 
+#include "face-tracker.hpp"
 #include "lookahead-ring.hpp"
 #include "mask-geometry.hpp"
 #include "motion-tripwire.hpp"
@@ -471,6 +472,110 @@ void test_lookahead_ring_subframerate_bracketing_and_stall()
 	CHECK(no_union_ring.last_completed_frame_id() == 11);
 }
 
+void test_outdoor_irl_bracketing_release_tracker()
+{
+	// Simulate OutdoorIrl @ 60 fps with 100 ms lookahead (6 delay frames) where
+	// 1280px GPU spikes or CPU mode cause every other frame (even frame IDs: 2, 4, 6, ...)
+	// to complete inference while odd frames are superseded by newest-frame-wins.
+	LookaheadConfig cfg;
+	cfg.target_delay_ms = 100; // 6 frames @ 60 fps
+	cfg.fps = 60.0f;
+	cfg.frame_width = 1920;
+	cfg.frame_height = 1080;
+	cfg.bytes_per_pixel = 4;
+	cfg.lookahead_union = true;
+	cfg.fail_closed_on_missing = true;
+	cfg.allow_subframerate_bracketing = true;
+
+	LookaheadRing ring(cfg);
+	FaceTracker tracker;
+	FaceTracker release_tracker;
+	tracker.set_crowd_mode(true);
+	release_tracker.set_crowd_mode(true);
+	tracker.set_hold_ms(500);
+	release_tracker.set_hold_ms(500);
+
+	constexpr uint64_t kFrameNs = 16667000ULL;
+	uint32_t exact_releases = 0;
+	uint32_t bracketed_releases = 0;
+	uint32_t initial_fallback_releases = 0;
+
+	for (uint64_t tick = 1; tick <= 24; ++tick) {
+		const uint64_t now_ns = tick * kFrameNs;
+		ring.push_frame(now_ns);
+
+		// Even frames complete 2 ticks after capture (33 ms total readback + inference).
+		if (tick >= 4 && ((tick - 2) % 2 == 0)) {
+			const uint64_t det_id = tick - 2;
+			const uint64_t det_ns = det_id * kFrameNs;
+			FaceDetection face{};
+			face.cx = 0.30f + 0.005f * static_cast<float>(det_id);
+			face.cy = 0.45f;
+			face.width = 0.12f;
+			face.height = 0.20f;
+			face.score = 0.90f;
+
+			DetectionBatch batch{};
+			batch.capture_ns = det_ns;
+			batch.frame_id = det_id;
+			batch.faces.push_back(face);
+			tracker.update(batch);
+			CHECK(ring.submit_detection(det_id, batch.faces));
+		}
+
+		const auto dec = ring.pop_release();
+		if (!dec.ready)
+			continue;
+
+		// Must never fail_closed under sub-framerate OutdoorIrl bracketing.
+		CHECK(!dec.fail_closed);
+
+		const uint64_t prev_rel_ns = release_tracker.last_capture_ns();
+		if (dec.exact_detection_arrived) {
+			DetectionBatch rel_batch{};
+			rel_batch.capture_ns = dec.capture_ns;
+			rel_batch.frame_id = dec.frame_id;
+			const size_t exact_n = std::min<size_t>(dec.exact_face_count, dec.faces.size());
+			rel_batch.faces.assign(dec.faces.begin(),
+					       dec.faces.begin() + static_cast<ptrdiff_t>(exact_n));
+			release_tracker.update(rel_batch);
+			CHECK(release_tracker.last_capture_ns() == dec.capture_ns);
+			++exact_releases;
+		} else {
+			// Bracketed frame must NOT overwrite release_tracker with an empty batch.
+			CHECK(dec.exact_face_count == 0);
+			CHECK(release_tracker.last_capture_ns() == prev_rel_ns);
+			++bracketed_releases;
+		}
+
+		std::vector<TrackedFace> sticker_faces;
+		if (release_tracker.last_capture_ns() != 0) {
+			sticker_faces = release_tracker.predict(dec.capture_ns);
+		} else {
+			sticker_faces = tracker.predict(dec.capture_ns);
+			++initial_fallback_releases;
+		}
+		std::vector<TrackedFace> mask_faces = sticker_faces;
+		const size_t exact_n = std::min<size_t>(dec.exact_face_count, dec.faces.size());
+		for (size_t i = exact_n; i < dec.faces.size(); ++i) {
+			const FaceDetection &d = dec.faces[i];
+			mask_faces.push_back({d.cx, d.cy, d.width, d.height, d.angle, d.profile_risk});
+		}
+
+		// Both sticker_faces (via release_tracker or initial tracker fallback) and
+		// mask_faces (including lookahead-unioned future frames) must stay populated.
+		CHECK(!sticker_faces.empty());
+		CHECK(mask_faces.size() >= sticker_faces.size());
+		if (!dec.exact_detection_arrived)
+			CHECK(dec.faces.size() > 0); // future [t+1..t+L] detections unioned
+	}
+
+	CHECK(initial_fallback_releases == 1); // Frame 1 (before Frame 2 exact hit)
+	CHECK(exact_releases > 0);
+	CHECK(bracketed_releases > 0);
+	CHECK(ring.missed_deadlines() == 0);
+}
+
 void test_lookahead_ring_vram_clamping_and_pool()
 {
 	// 4K RGBA = 3840 * 2160 * 4 = 33,177,600 bytes (~31.64 MB/frame).
@@ -678,6 +783,7 @@ int main()
 	test_static_zones_union_rasterization();
 	test_lookahead_ring_exact_match_union_and_fail_closed();
 	test_lookahead_ring_subframerate_bracketing_and_stall();
+	test_outdoor_irl_bracketing_release_tracker();
 	test_lookahead_ring_vram_clamping_and_pool();
 	test_adaptive_privacy_floors();
 	test_safety_monitor_hub();

@@ -319,6 +319,7 @@ bool DetectionWorker::set_model(const std::string &model_path)
 			return false;
 		scenario_config_.face_model_path = model_path;
 		config_changed_ = true;
+		reloading_.store(true, std::memory_order_release);
 		generation_++;
 		pending_queue_.clear();
 		results_queue_.clear();
@@ -375,6 +376,7 @@ bool DetectionWorker::set_scenario_config(const ScenarioWorkerConfig &config)
 		scenario_config_ = config;
 		if (structural_change) {
 			config_changed_ = true;
+			reloading_.store(true, std::memory_order_release);
 			generation_++;
 			pending_queue_.clear();
 			results_queue_.clear();
@@ -422,7 +424,8 @@ void DetectionWorker::submit(const uint8_t *rgba, int width, int height, uint32_
 		const size_t row_bytes = static_cast<size_t>(width) * 4;
 		PendingFrame item;
 		const bool single_slot_latest =
-			(frame_id == 0) || (scenario_config_.mode == ScenarioMode::HeadSegmentation);
+			(frame_id == 0) || (scenario_config_.mode == ScenarioMode::HeadSegmentation) ||
+			(scenario_config_.mode == ScenarioMode::OutdoorIrl);
 		if (single_slot_latest && !pending_queue_.empty()) {
 			// Reuse buffer in zero-latency or sub-framerate mode (newest-frame-wins,
 			// preserving its real frame_id and capture_ns so no stale backlog builds up).
@@ -702,6 +705,15 @@ void DetectionWorker::run()
 				clear_error();
 			else
 				report(first_err);
+			bool still_reloading = false;
+			{
+				std::lock_guard lock(mutex_);
+				still_reloading = config_changed_;
+				if (!still_reloading)
+					reloading_.store(false, std::memory_order_release);
+			}
+			if (!still_reloading)
+				status_revision_.fetch_add(1, std::memory_order_release);
 			continue;
 		}
 

@@ -414,11 +414,25 @@ bool wait_for_worker_batch(DetectionWorker &worker, DetectionBatch &out, int tim
 	return false;
 }
 
+bool wait_for_status_rev(DetectionWorker &worker, uint64_t min_rev, int timeout_ms = 5000)
+{
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	while (std::chrono::steady_clock::now() < deadline) {
+		if (worker.status_revision() >= min_rev && !worker.is_reloading())
+			return true;
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	return false;
+}
+
 void test_worker_outdoor_irl_fail_closed()
 {
 	std::string logged_err;
 	DetectionWorker worker("C:\\nonexistent_obs_deface_dir\\libmediapipe.dll",
 			       [&](const std::string &err) { logged_err = err; });
+	CHECK(worker.status_revision() == 0);
+	CHECK(!worker.is_reloading());
+
 	ScenarioWorkerConfig cfg{};
 	cfg.mode = ScenarioMode::OutdoorIrl;
 	cfg.ort_dll_path = "C:\\nonexistent_obs_deface_dir\\onnxruntime.dll";
@@ -438,6 +452,23 @@ void test_worker_outdoor_irl_fail_closed()
 	CHECK(worker.has_model_error());
 	CHECK(!worker.last_error_message().empty());
 	CHECK(worker.active_provider().empty());
+	const uint64_t rev1 = worker.status_revision();
+	CHECK(rev1 >= 1);
+	CHECK(!worker.is_reloading());
+
+	// Toggling scrfd_use_directml (true -> false -> true) must bump status_revision and clear is_reloading.
+	cfg.scrfd_use_directml = false;
+	CHECK(worker.set_scenario_config(cfg));
+	CHECK(wait_for_status_rev(worker, rev1 + 1, 3000));
+	const uint64_t rev2 = worker.status_revision();
+	CHECK(rev2 > rev1);
+	CHECK(!worker.is_reloading());
+
+	cfg.scrfd_use_directml = true;
+	CHECK(worker.set_scenario_config(cfg));
+	CHECK(wait_for_status_rev(worker, rev2 + 1, 3000));
+	CHECK(worker.status_revision() > rev2);
+	CHECK(!worker.is_reloading());
 }
 
 void test_worker_outdoor_irl_live(const std::string &ort_dll, const std::string &models_dir)
@@ -445,6 +476,8 @@ void test_worker_outdoor_irl_live(const std::string &ort_dll, const std::string 
 	std::string last_err;
 	DetectionWorker worker(ort_dll, [&](const std::string &err) { last_err = err; });
 	worker.set_min_confidence(0.45f);
+	CHECK(worker.status_revision() == 0);
+	CHECK(!worker.is_reloading());
 
 	const std::vector<uint8_t> synth = make_synthetic_1080p(960, 540);
 	const uint32_t stride = 960u * 4u;
@@ -465,16 +498,21 @@ void test_worker_outdoor_irl_live(const std::string &ort_dll, const std::string 
 	CHECK(batch.model_ready);
 	CHECK(batch.inference_ms > 0.0f);
 	CHECK(!worker.has_model_error());
+	const uint64_t rev1 = worker.status_revision();
+	CHECK(rev1 >= 1);
+	CHECK(!worker.is_reloading());
 	const std::string provider_25g = worker.active_provider();
 	CHECK(provider_25g == "DirectML" || provider_25g == "CPU");
 
 	// 2. Runtime resolution switch (960 -> 1280) without model reload.
 	cfg.scrfd_long_side = 1280;
 	CHECK(!worker.set_scenario_config(cfg));
+	CHECK(!worker.is_reloading());
 	worker.submit(synth.data(), 960, 540, stride, 2000000ULL, 0, 2);
 	CHECK(wait_for_worker_batch(worker, batch, 10000));
 	CHECK(batch.model_ready);
 	CHECK(batch.frame_id == 2);
+	CHECK(worker.status_revision() == rev1);
 
 	// 3. Structural switch to SCRFD-10G @ 960.
 	cfg.scrfd_model_path = join_path(models_dir, "scrfd_10g.onnx");
@@ -486,27 +524,49 @@ void test_worker_outdoor_irl_live(const std::string &ort_dll, const std::string 
 	CHECK(batch.model_ready);
 	CHECK(batch.inference_ms > 0.0f);
 	CHECK(!worker.has_model_error());
+	const uint64_t rev2 = worker.status_revision();
+	CHECK(rev2 > rev1);
+	CHECK(!worker.is_reloading());
 
-	// 4. Explicit CPU provider switch.
+	// 4. Explicit CPU provider switch (true -> false) increments status_revision and clears is_reloading.
 	cfg.scrfd_use_directml = false;
 	CHECK(worker.set_scenario_config(cfg));
+	CHECK(wait_for_status_rev(worker, rev2 + 1, 10000));
+	const uint64_t rev3 = worker.status_revision();
+	CHECK(rev3 > rev2);
+	CHECK(!worker.is_reloading());
+	CHECK(worker.active_provider() == "CPU");
 	worker.submit(synth.data(), 960, 540, stride, 4000000ULL, 0, 4);
 	CHECK(wait_for_worker_batch(worker, batch, 10000));
 	CHECK(batch.model_ready);
 	CHECK(worker.active_provider() == "CPU");
 
+	// 4b. Toggle DirectML back on (false -> true) increments status_revision and clears is_reloading.
+	cfg.scrfd_use_directml = true;
+	CHECK(worker.set_scenario_config(cfg));
+	CHECK(wait_for_status_rev(worker, rev3 + 1, 10000));
+	const uint64_t rev4 = worker.status_revision();
+	CHECK(rev4 > rev3);
+	CHECK(!worker.is_reloading());
+	CHECK(worker.active_provider() == provider_25g);
+	worker.submit(synth.data(), 960, 540, stride, 4500000ULL, 0, 5);
+	CHECK(wait_for_worker_batch(worker, batch, 10000));
+	CHECK(batch.model_ready);
+
 	// 5. Missing SCRFD model path -> must fail closed (model_ready == false, has_model_error == true).
 	cfg.scrfd_model_path = join_path(models_dir, "nonexistent_scrfd_model.onnx");
 	CHECK(worker.set_scenario_config(cfg));
-	worker.submit(synth.data(), 960, 540, stride, 5000000ULL, 0, 5);
+	worker.submit(synth.data(), 960, 540, stride, 5000000ULL, 0, 6);
 	CHECK(wait_for_worker_batch(worker, batch, 5000));
 	CHECK(batch.scenario == ScenarioMode::OutdoorIrl);
 	CHECK(!batch.model_ready);
 	CHECK(batch.faces.empty());
 	CHECK(worker.has_model_error());
 	CHECK(worker.active_provider().empty());
+	CHECK(worker.status_revision() > rev4);
+	CHECK(!worker.is_reloading());
 
-	std::printf("[worker] DetectionWorker OutdoorIrl (2.5G=%s, 10G, CPU toggle, missing-model fail-closed) OK\n",
+	std::printf("[worker] DetectionWorker OutdoorIrl (2.5G=%s, 10G, DML<->CPU toggle rev/reload, missing-model fail-closed) OK\n",
 		    provider_25g.c_str());
 }
 

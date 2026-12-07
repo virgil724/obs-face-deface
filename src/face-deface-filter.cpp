@@ -333,6 +333,7 @@ struct Filter {
 	bool pose_fallback_active = false;
 	std::string last_published_name;
 	std::string last_logged_provider;
+	uint64_t last_worker_status_rev = 0;
 
 	// P2: HandcamGuard face-intrusion blackout latch.
 	std::atomic<bool> intrusion_latched{false};
@@ -411,14 +412,17 @@ std::string onnxruntime_dll_path()
 std::string format_outdoor_irl_note(const Filter *f, bool use_directml)
 {
 	std::string provider_label;
-	if (f && f->worker) {
+	if (f && f->worker && !f->worker->is_reloading()) {
 		const std::string active = f->worker->active_provider();
 		const std::string fallback = f->worker->provider_fallback_reason();
-		if (active == "DirectML") {
+		if (active == "DirectML" && use_directml) {
 			provider_label = obs_module_text("OutdoorIrl.ProviderDml");
 		} else if (active == "CPU") {
-			provider_label = fallback.empty() ? obs_module_text("OutdoorIrl.ProviderCpu")
-							  : obs_module_text("OutdoorIrl.ProviderCpuFallback");
+			if (!use_directml) {
+				provider_label = obs_module_text("OutdoorIrl.ProviderCpu");
+			} else if (!fallback.empty()) {
+				provider_label = obs_module_text("OutdoorIrl.ProviderCpuFallback");
+			}
 		}
 	}
 	if (provider_label.empty()) {
@@ -1665,6 +1669,12 @@ void filter_tick(void *data, float seconds)
 	ensure_images_loaded(f, /*in_graphics=*/false);
 	tick_sticker_source(f);
 
+	const uint64_t status_rev = f->worker ? f->worker->status_revision() : 0;
+	if (status_rev != f->last_worker_status_rev) {
+		f->last_worker_status_rev = status_rev;
+		obs_source_update_properties(f->source);
+	}
+
 	const bool enabled = obs_source_enabled(f->source);
 	if (enabled && !f->was_enabled) {
 		f->worker->invalidate();
@@ -1808,7 +1818,8 @@ void filter_render(void *data, gs_effect_t *)
 	ring_cfg.lookahead_union = f->active_settings.lookahead_union;
 	ring_cfg.fail_closed_on_missing = true;
 	ring_cfg.allow_subframerate_bracketing =
-		(f->active_settings.scenario_mode == ScenarioMode::HeadSegmentation);
+		(f->active_settings.scenario_mode == ScenarioMode::HeadSegmentation ||
+		 f->active_settings.scenario_mode == ScenarioMode::OutdoorIrl);
 	f->lookahead_pool->configure(ring_cfg);
 	const bool bypass = f->lookahead_pool->ring().is_bypassed();
 	if (f->was_lookahead_active != !bypass) {
@@ -1868,7 +1879,8 @@ void filter_render(void *data, gs_effect_t *)
 	if (new_tick) {
 		const uint64_t readback_delay =
 			(!bypass && (f->lookahead_pool->ring().effective_delay_frames() <= 3 ||
-				     f->active_settings.scenario_mode == ScenarioMode::HeadSegmentation))
+				     f->active_settings.scenario_mode == ScenarioMode::HeadSegmentation ||
+				     f->active_settings.scenario_mode == ScenarioMode::OutdoorIrl))
 				? 1ULL
 				: kReadbackDelayFrames;
 		submit_ready_stages(f, readback_delay);
@@ -1979,7 +1991,8 @@ void filter_render(void *data, gs_effect_t *)
 			f->last_release_dec = f->lookahead_pool->ring().pop_release();
 			if (ring_copy_failed)
 				f->last_release_dec.fail_closed = true;
-			if (f->last_release_dec.ready && !f->last_release_dec.fail_closed) {
+			if (f->last_release_dec.ready && !f->last_release_dec.fail_closed &&
+			    f->last_release_dec.exact_detection_arrived) {
 				DetectionBatch rel_batch;
 				rel_batch.capture_ns = f->last_release_dec.capture_ns;
 				rel_batch.generation = f->expected_generation;
@@ -2018,7 +2031,9 @@ void filter_render(void *data, gs_effect_t *)
 				render_input = rel_tex;
 				ring_fail_closed = dec.fail_closed;
 			}
-			sticker_faces = f->release_tracker.predict(dec.capture_ns);
+			sticker_faces = (f->release_tracker.last_capture_ns() != 0)
+						? f->release_tracker.predict(dec.capture_ns)
+						: f->tracker.predict(dec.capture_ns);
 			mask_faces = sticker_faces;
 			// Append future [t+1..t+L] lookahead-union detections into mask_faces so fast
 			// emerging motion is pre-masked without duplicating stickers.
@@ -2570,7 +2585,15 @@ obs_properties_t *filter_properties(void *data)
 	obs_property_set_long_description(use_dml, obs_module_text("OutdoorIrl.UseDirectML.Help"));
 	obs_property_set_modified_callback2(use_dml, scenario_mode_modified, f);
 
-	const std::string irl_note_text = format_outdoor_irl_note(f, true);
+	bool use_dml_initial = true;
+	if (f && f->source) {
+		obs_data_t *cur_settings = obs_source_get_settings(f->source);
+		if (cur_settings) {
+			use_dml_initial = obs_data_get_bool(cur_settings, "scrfd_use_directml");
+			obs_data_release(cur_settings);
+		}
+	}
+	const std::string irl_note_text = format_outdoor_irl_note(f, use_dml_initial);
 	obs_property_t *irl_note =
 		obs_properties_add_text(props, "outdoor_irl_note", irl_note_text.c_str(), OBS_TEXT_INFO);
 	obs_property_text_set_info_type(irl_note, OBS_TEXT_INFO_NORMAL);

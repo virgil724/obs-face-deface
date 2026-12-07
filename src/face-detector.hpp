@@ -166,15 +166,17 @@ public:
 	// Execution provider telemetry for OutdoorIrl ("DirectML" / "CPU", or empty).
 	std::string active_provider() const;
 	std::string provider_fallback_reason() const;
+	bool is_reloading() const { return reloading_.load(std::memory_order_acquire); }
+	uint64_t status_revision() const { return status_revision_.load(std::memory_order_acquire); }
 
 	// Drops pending/ready frames and advances the generation epoch so in-flight
 	// pre-transition detections are discarded. Returns the new generation id.
 	uint64_t invalidate();
 
 	// Replaces any frame still waiting when `frame_id == 0` (zero-latency mode)
-	// or when running a sub-framerate scenario (`HeadSegmentation`, newest-frame-wins
-	// preserving `frame_id`/`capture_ns` to prevent queue backlogs), or queues into
-	// a small bounded FIFO for fast lookahead modes.
+	// or when running a sub-framerate / newest-frame-wins scenario (`HeadSegmentation`
+	// or `OutdoorIrl`, preserving `frame_id`/`capture_ns` to prevent queue backlogs),
+	// or queues into a small bounded FIFO for fast lookahead modes.
 	void submit(const uint8_t *rgba, int width, int height, uint32_t stride, uint64_t capture_ns,
 		    uint64_t generation = 0, uint64_t frame_id = 0);
 
@@ -212,6 +214,8 @@ private:
 
 	std::atomic<float> min_confidence_{0.5f};
 	std::atomic<bool> model_error_{false};
+	std::atomic<bool> reloading_{false};
+	std::atomic<uint64_t> status_revision_{0};
 	mutable std::mutex error_mutex_;
 	std::string last_error_;
 	std::string active_provider_;

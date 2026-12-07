@@ -1,0 +1,111 @@
+# MediaMTX v1.x Privacy Firewall Configuration for deface-relay (Proxmox RTX 2070 LXC)
+#
+# Architecture:
+#   Phone (Moblin / IRL Pro)
+#       │  SRT publish: srt://<lxc-ip>:8890?streamid=publish:irl-raw&pkt_size=1316
+#       ▼
+#   MediaMTX path: /irl-raw  ──(runOnReady)──►  deface-relay (RTX 2070 CUDA SCRFD-10G @ 1280px,
+#                                               150ms A/V-synced Lookahead, 1500ms Vector Coasting,
+#                                               NVDEC + NVENC h264_nvenc)
+#       │  RTSP publish (localhost only)
+#       ▼
+#   MediaMTX path: /irl-clean
+#       │  SRT read: srt://<lxc-ip>:8890?streamid=read:irl-clean
+#       ▼
+#   Desktop OBS (ONLY subscribes to /irl-clean — unmasked raw video NEVER touches OBS!)
+#
+# Tailscale Phone Remote Panic Control:
+#   Open http://<lxc-tailscale-ip>:8090/?token=REPLACE_WITH_LONG_RANDOM_TOKEN on your phone
+#   for the big red "緊急全黑 PANIC BLACKOUT" button and live tuning (confidence / coast_ms).
+#   For tighter isolation, replace `--http-bind 0.0.0.0` with your LXC's Tailscale IP
+#   (e.g., `--http-bind 100.x.y.z`) and firewall port 8090 on non-Tailscale interfaces.
+
+logLevel: info
+logDestinations: [stdout]
+
+# Keep RTSP bound to localhost so raw video stays strictly inside the LXC.
+# (Change to `:8554` only if Desktop OBS must pull /irl-clean over RTSP instead of SRT.)
+rtsp: yes
+rtspAddress: 127.0.0.1:8554
+rtspTransports: [tcp]
+
+# SRT: recommended low-latency ingest from phone (Moblin / IRL Pro) AND pull into OBS.
+srt: yes
+srtAddress: :8890
+
+# RTMP: optional fallback if your phone encoder prefers RTMP over SRT.
+rtmp: yes
+rtmpAddress: :1935
+
+# Disable HLS/WebRTC so unmasked paths are never exposed over HTTP.
+hls: no
+webrtc: no
+
+# Optional hardening (recommended): block external clients from reading /irl-raw
+# while still allowing localhost (deface-relay) to read /irl-raw & publish /irl-clean.
+# Uncomment and set strong credentials when exposing SRT/RTMP outside Tailscale:
+# authMethod: internal
+# authInternalUsers:
+#   - user: any
+#     pass:
+#     ips: ['127.0.0.1', '::1']
+#     permissions:
+#       - action: read
+#         path: irl-raw
+#       - action: publish
+#         path: irl-clean
+#   - user: phone
+#     pass: REPLACE_PHONE_PASS
+#     ips: []
+#     permissions:
+#       - action: publish
+#         path: irl-raw
+#   - user: obs
+#     pass: REPLACE_OBS_PASS
+#     ips: []
+#     permissions:
+#       - action: read
+#         path: irl-clean
+
+paths:
+  # 1) Raw phone ingest path — automatically spawns deface-relay when phone starts streaming
+  irl-raw:
+    source: publisher
+    # Phone publishes to:
+    #   SRT (recommended): srt://<lxc-ip>:8890?streamid=publish:irl-raw&pkt_size=1316
+    #   RTMP (fallback):   rtmp://<lxc-ip>:1935/irl-raw
+    #
+    # Replace REPLACE_WITH_LONG_RANDOM_TOKEN before production use (e.g. `openssl rand -hex 24`).
+    # Tip: set --http-bind to your Tailscale IP (100.x.y.z) instead of 0.0.0.0 if you only
+    # want the Panic UI reachable over Tailscale.
+    runOnReady: >-
+      env LD_LIBRARY_PATH=/opt/deface-relay/lib:/usr/local/cuda/lib64
+      /opt/deface-relay/deface-relay
+      --input rtsp://127.0.0.1:8554/irl-raw
+      --output rtsp://127.0.0.1:8554/irl-clean
+      --model /opt/deface-relay/models/scrfd_10g.onnx
+      --ort-lib /opt/deface-relay/lib/libonnxruntime.so
+      --detect-res 1280
+      --confidence 0.35
+      --mask-type blur
+      --mask-scale 1.20
+      --delay-ms 150
+      --hold-ms 250
+      --coast-ms 1500
+      --coast-damping 0.25
+      --gpu
+      --device-id 0
+      --hwaccel cuda
+      --encoder h264_nvenc
+      --bitrate 6000k
+      --http-bind 0.0.0.0
+      --http-port 8090
+      --http-token REPLACE_WITH_LONG_RANDOM_TOKEN
+    runOnReadyRestart: yes
+
+  # 2) Clean anonymized egress path — OBS subscribes ONLY here!
+  irl-clean:
+    source: publisher
+    # Desktop OBS Media Source (uncheck "Local File"):
+    #   SRT (recommended): srt://<lxc-ip>:8890?streamid=read:irl-clean
+    #   RTSP (if :8554):   rtsp://<lxc-ip>:8554/irl-clean

@@ -1,0 +1,80 @@
+# systemd service template for running deface-relay standalone (24/7) alongside MediaMTX.
+#
+# When to use this unit vs MediaMTX `runOnReady`:
+#   - On-demand phone IRL stream (Moblin / IRL Pro connects & disconnects):
+#     Prefer MediaMTX `runOnReady` in relay/deploy/mediamtx.yml.example so GPU stays idle
+#     when you are offline.
+#   - Always-on RTSP camera / permanent relay / dedicated service managed by systemd:
+#     Use this unit!
+#
+# Install:
+#   sudo cp relay/deploy/deface-relay.service /etc/systemd/system/
+#   sudo install -m 0600 /dev/null /etc/default/deface-relay
+#   # Put your secrets and overrides in /etc/default/deface-relay, e.g.:
+#   #   DEFACE_INPUT=rtsp://127.0.0.1:8554/irl-raw
+#   #   DEFACE_OUTPUT=rtsp://127.0.0.1:8554/irl-clean
+#   #   DEFACE_HTTP_BIND=0.0.0.0
+#   #   DEFACE_HTTP_PORT=8090
+#   #   DEFACE_HTTP_TOKEN=your_long_random_token
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now deface-relay
+#   sudo journalctl -u deface-relay -f
+
+[Unit]
+Description=deface-relay Privacy Anonymization Relay (RTX 2070 CUDA + NVENC)
+After=network-online.target mediamtx.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/deface-relay
+
+# Default parameters (override cleanly in /etc/default/deface-relay)
+Environment="LD_LIBRARY_PATH=/opt/deface-relay/lib:/usr/local/cuda/lib64:/usr/lib/x86_64-linux-gnu"
+Environment="DEFACE_INPUT=rtsp://127.0.0.1:8554/irl-raw"
+Environment="DEFACE_OUTPUT=rtsp://127.0.0.1:8554/irl-clean"
+Environment="DEFACE_MODEL=/opt/deface-relay/models/scrfd_10g.onnx"
+Environment="DEFACE_DETECT_RES=1280"
+Environment="DEFACE_CONFIDENCE=0.35"
+Environment="DEFACE_DELAY_MS=150"
+Environment="DEFACE_HOLD_MS=250"
+Environment="DEFACE_COAST_MS=1500"
+Environment="DEFACE_COAST_DAMPING=0.25"
+Environment="DEFACE_BITRATE=6000k"
+Environment="DEFACE_HTTP_BIND=0.0.0.0"
+Environment="DEFACE_HTTP_PORT=8090"
+Environment="DEFACE_HTTP_TOKEN=REPLACE_WITH_LONG_RANDOM_TOKEN"
+EnvironmentFile=-/etc/default/deface-relay
+
+ExecStart=/opt/deface-relay/deface-relay \
+    --input ${DEFACE_INPUT} \
+    --output ${DEFACE_OUTPUT} \
+    --model ${DEFACE_MODEL} \
+    --ort-lib /opt/deface-relay/lib/libonnxruntime.so \
+    --detect-res ${DEFACE_DETECT_RES} \
+    --confidence ${DEFACE_CONFIDENCE} \
+    --mask-type blur \
+    --mask-scale 1.20 \
+    --delay-ms ${DEFACE_DELAY_MS} \
+    --hold-ms ${DEFACE_HOLD_MS} \
+    --coast-ms ${DEFACE_COAST_MS} \
+    --coast-damping ${DEFACE_COAST_DAMPING} \
+    --gpu \
+    --device-id 0 \
+    --hwaccel cuda \
+    --encoder h264_nvenc \
+    --bitrate ${DEFACE_BITRATE} \
+    --http-bind ${DEFACE_HTTP_BIND} \
+    --http-port ${DEFACE_HTTP_PORT} \
+    --http-token ${DEFACE_HTTP_TOKEN}
+
+Restart=always
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=deface-relay
+
+[Install]
+WantedBy=multi-user.target

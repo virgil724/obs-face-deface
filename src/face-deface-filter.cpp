@@ -316,7 +316,8 @@ gs_texture_t *render_background_to(gs_texrender_t *&target, const gs_image_file_
 
 	return render_to(target, width, height, [&] {
 		gs_blend_state_push();
-		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+		gs_enable_blending(true);
+		gs_blend_function_separate(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 		vec4 black;
 		vec4_set(&black, 0.0f, 0.0f, 0.0f, 1.0f);
 		gs_clear(GS_CLEAR_COLOR, &black, 0.0f, 0);
@@ -477,7 +478,9 @@ void draw_stickers(Filter *f, const Sticker &sticker, const std::vector<TrackedF
 	const bool previous_srgb = gs_framebuffer_srgb_enabled();
 	gs_enable_framebuffer_srgb(true);
 	gs_blend_state_push();
-	gs_blend_function(sticker.premultiplied ? GS_BLEND_ONE : GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA);
+	gs_enable_blending(true);
+	gs_blend_function_separate(sticker.premultiplied ? GS_BLEND_ONE : GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA,
+				   GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 
 	gs_effect_t *base = obs_get_base_effect(OBS_EFFECT_DEFAULT);
 	gs_effect_set_texture_srgb(gs_effect_get_param_by_name(base, "image"), sticker.texture);
@@ -921,7 +924,6 @@ void filter_destroy(void *data)
 	gs_texrender_destroy(f->blur_horizontal);
 	gs_texrender_destroy(f->sticker_render);
 	gs_texrender_destroy(f->output_render);
-	release_sticker_source(f);
 	for (gs_texrender_t *render : f->blur_levels)
 		gs_texrender_destroy(render);
 	gs_effect_destroy(f->effect);
@@ -929,6 +931,7 @@ void filter_destroy(void *data)
 	gs_image_file_free(&f->background);
 	obs_leave_graphics();
 
+	release_sticker_source(f);
 	delete f;
 }
 

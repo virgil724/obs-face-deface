@@ -74,8 +74,10 @@ struct LookaheadReleaseDecision {
 	uint64_t capture_ns = 0;
 
 	// Exact detections for frame `t`, or union of `[t, t + L]` when
-	// `lookahead_union` is enabled.
+	// `lookahead_union` is enabled. The first `exact_face_count` elements are
+	// always the detections from releasing frame `t` itself.
 	std::vector<FaceDetection> faces;
+	uint32_t exact_face_count = 0;
 	// Number of slots in `[t, t + L]` whose detections contributed to `faces`.
 	uint32_t union_frames_used = 0;
 };

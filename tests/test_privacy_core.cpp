@@ -5,6 +5,7 @@
 //   - SafetyMonitorHub
 
 #include "lookahead-ring.hpp"
+#include "mask-geometry.hpp"
 #include "motion-tripwire.hpp"
 #include "safety-monitor.hpp"
 #include "static-zones.hpp"
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <thread>
 #include <vector>
@@ -291,6 +293,7 @@ void test_lookahead_ring_exact_match_union_and_fail_closed()
 	CHECK(!d.fail_closed);
 	CHECK(d.exact_detection_arrived);
 	CHECK(d.frame_id == 1 && d.gpu_slot == 0);
+	CHECK(d.exact_face_count == 1);
 	CHECK(d.union_frames_used == 2);
 	CHECK(d.faces.size() == 2);
 
@@ -371,8 +374,59 @@ void test_lookahead_ring_vram_clamping_and_pool()
 		pool.configure(cfg1080);
 		CHECK(pool.handle_count() == 3);
 		CHECK(destroyed == 4 && created == 7);
+
+		// Resolution-only change with identical slot_count (1920x1080 -> 1280x720,
+		// both 3 slots) MUST clear queued slots and recreate handles cleanly.
+		pool.ring().push_frame(300 * kMs);
+		CHECK(pool.ring().buffered_frames() == 1);
+		LookaheadConfig cfg720 = cfg1080;
+		cfg720.frame_width = 1280;
+		cfg720.frame_height = 720;
+		pool.configure(cfg720);
+		CHECK(pool.handle_count() == 3);
+		CHECK(pool.ring().buffered_frames() == 0);
+		CHECK(destroyed == 7 && created == 10);
 	}
 	CHECK(created == destroyed);
+
+	// Standalone LookaheadRing also clears queued entries on resolution-only change.
+	LookaheadConfig cfg_a;
+	cfg_a.target_delay_ms = 50;
+	cfg_a.fps = 60.0f;
+	cfg_a.frame_width = 1920;
+	cfg_a.frame_height = 1080;
+	LookaheadRing standalone(cfg_a);
+	standalone.push_frame(100 * kMs);
+	CHECK(standalone.buffered_frames() == 1);
+	LookaheadConfig cfg_b = cfg_a;
+	cfg_b.frame_width = 1280;
+	cfg_b.frame_height = 720;
+	standalone.configure(cfg_b);
+	CHECK(standalone.slot_count() == 4);
+	CHECK(standalone.buffered_frames() == 0);
+}
+
+void test_adaptive_privacy_floors()
+{
+	// Close-up face (45% of 1920px = 864px) with low user strength (20%):
+	// adaptive floor must push sigma >= 86.4px and mosaic block >= ~121px (snapped).
+	const std::vector<TrackedFace> closeup = {{0.5f, 0.5f, 0.45f, 0.45f, 0.0f, 0.0f}};
+	const float max_px = max_face_size_pixels(closeup, 1920, 1080);
+	CHECK(std::abs(max_px - 864.0f) < 1e-3f);
+
+	const float base_sigma = blur_sigma_pixels(1920, 0.2f);
+	const float floor_sigma = adaptive_blur_sigma_pixels(1920, 0.2f, max_px, true);
+	const float off_sigma = adaptive_blur_sigma_pixels(1920, 0.2f, max_px, false);
+	CHECK(std::abs(off_sigma - base_sigma) < 1e-4f);
+	CHECK(floor_sigma >= max_px * kMinBlurSigmaFaceRatio - 1e-4f);
+	CHECK(floor_sigma > base_sigma * 5.0f);
+
+	const float base_block = pixellate_block_pixels(1920, 1080, 0.2f);
+	const float floor_block = adaptive_pixellate_block_pixels(1920, 1080, 0.2f, max_px, true);
+	const float off_block = adaptive_pixellate_block_pixels(1920, 1080, 0.2f, max_px, false);
+	CHECK(std::abs(off_block - base_block) < 1e-4f);
+	CHECK(floor_block >= max_px * kMinMosaicBlockFaceRatio - 1e-4f);
+	CHECK(floor_block > base_block * 2.0f);
 }
 
 // ---- SafetyMonitorHub tests ----
@@ -462,6 +516,7 @@ int main()
 	test_static_zones_union_rasterization();
 	test_lookahead_ring_exact_match_union_and_fail_closed();
 	test_lookahead_ring_vram_clamping_and_pool();
+	test_adaptive_privacy_floors();
 	test_safety_monitor_hub();
 	std::printf("all privacy core tests passed\n");
 	return 0;

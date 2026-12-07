@@ -20,6 +20,8 @@ namespace {
 // to its results, so dragging the slider does not reload the model.
 constexpr float kDetectorFloorConfidence = 0.2f;
 constexpr float kSuppressionThreshold = 0.3f;
+constexpr size_t kMaxPendingLookaheadFrames = 4;
+constexpr size_t kMaxCompletedBatches = 16;
 
 // BlazeFace keypoint order: right eye, left eye, nose, mouth, right ear, left ear.
 constexpr uint32_t kRightEye = 0;
@@ -282,8 +284,8 @@ bool DetectionWorker::set_model(const std::string &model_path)
 		model_path_ = model_path;
 		model_changed_ = true;
 		generation_++;
-		has_pending_ = false;
-		has_result_ = false;
+		pending_queue_.clear();
+		results_queue_.clear();
 	}
 	wake_.notify_all();
 	return true;
@@ -293,27 +295,38 @@ uint64_t DetectionWorker::invalidate()
 {
 	std::lock_guard lock(mutex_);
 	generation_++;
-	has_pending_ = false;
-	has_result_ = false;
+	pending_queue_.clear();
+	results_queue_.clear();
 	return generation_;
 }
 
 void DetectionWorker::submit(const uint8_t *rgba, int width, int height, uint32_t stride, uint64_t capture_ns,
-			     uint64_t generation)
+			     uint64_t generation, uint64_t frame_id)
 {
 	{
 		std::lock_guard lock(mutex_);
 		if (generation != 0 && generation != generation_)
 			return;
 		const size_t row_bytes = static_cast<size_t>(width) * 4;
-		pending_.resize(row_bytes * height);
+		PendingFrame item;
+		if (frame_id == 0 && !pending_queue_.empty()) {
+			// Reuse buffer in zero-latency mode to avoid per-frame allocations.
+			item.pixels = std::move(pending_queue_.back().pixels);
+			pending_queue_.clear();
+		} else if (frame_id != 0 && pending_queue_.size() >= kMaxPendingLookaheadFrames) {
+			item.pixels = std::move(pending_queue_.front().pixels);
+			pending_queue_.pop_front();
+		}
+		item.pixels.resize(row_bytes * height);
 		for (int y = 0; y < height; y++)
-			std::memcpy(pending_.data() + y * row_bytes, rgba + static_cast<size_t>(y) * stride, row_bytes);
-		pending_width_ = width;
-		pending_height_ = height;
-		pending_capture_ns_ = capture_ns;
-		pending_generation_ = generation != 0 ? generation : generation_;
-		has_pending_ = true;
+			std::memcpy(item.pixels.data() + y * row_bytes, rgba + static_cast<size_t>(y) * stride,
+				    row_bytes);
+		item.width = width;
+		item.height = height;
+		item.capture_ns = capture_ns;
+		item.generation = generation != 0 ? generation : generation_;
+		item.frame_id = frame_id;
+		pending_queue_.push_back(std::move(item));
 	}
 	wake_.notify_all();
 }
@@ -321,17 +334,17 @@ void DetectionWorker::submit(const uint8_t *rgba, int width, int height, uint32_
 bool DetectionWorker::take_result(DetectionBatch &batch)
 {
 	std::lock_guard lock(mutex_);
-	if (!has_result_)
+	if (results_queue_.empty())
 		return false;
-	batch = std::move(result_);
-	has_result_ = false;
+	batch = std::move(results_queue_.front());
+	results_queue_.pop_front();
 	return true;
 }
 
 void DetectionWorker::run()
 {
 	std::unique_ptr<MediaPipeFaceDetector> detector;
-	std::vector<uint8_t> frame;
+	PendingFrame current;
 	std::vector<FaceDetection> faces;
 	std::string reported_error;
 
@@ -343,16 +356,12 @@ void DetectionWorker::run()
 	};
 
 	for (;;) {
-		int width = 0;
-		int height = 0;
-		uint64_t capture_ns = 0;
-		uint64_t generation = 0;
 		std::string new_model;
 		bool load_model = false;
 		bool run_detection = false;
 		{
 			std::unique_lock lock(mutex_);
-			wake_.wait(lock, [&] { return stopping_ || model_changed_ || has_pending_; });
+			wake_.wait(lock, [&] { return stopping_ || model_changed_ || !pending_queue_.empty(); });
 			if (stopping_)
 				return;
 			if (model_changed_) {
@@ -360,12 +369,8 @@ void DetectionWorker::run()
 				load_model = true;
 				model_changed_ = false;
 			} else {
-				frame.swap(pending_);
-				width = pending_width_;
-				height = pending_height_;
-				capture_ns = pending_capture_ns_;
-				generation = pending_generation_;
-				has_pending_ = false;
+				current = std::move(pending_queue_.front());
+				pending_queue_.pop_front();
 				run_detection = true;
 			}
 		}
@@ -386,14 +391,17 @@ void DetectionWorker::run()
 
 		const auto start = std::chrono::steady_clock::now();
 		std::string error;
-		const bool ok = detector->detect(frame.data(), width, height, faces, error);
+		const bool ok =
+			detector->detect(current.pixels.data(), current.width, current.height, faces, error);
 		const auto elapsed = std::chrono::steady_clock::now() - start;
 		if (!ok) {
 			report(error);
 			continue;
 		}
+		const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+		const float inference_ms = static_cast<float>(elapsed_ns) / 1e6f;
 		detect_count_++;
-		detect_total_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+		detect_total_ns_ += elapsed_ns;
 
 		const float min_confidence = min_confidence_;
 		faces.erase(std::remove_if(faces.begin(), faces.end(),
@@ -401,11 +409,16 @@ void DetectionWorker::run()
 			    faces.end());
 
 		std::lock_guard lock(mutex_);
-		if (generation != generation_ || model_changed_)
+		if (current.generation != generation_ || model_changed_)
 			continue;
-		result_.capture_ns = capture_ns;
-		result_.generation = generation;
-		result_.faces = faces;
-		has_result_ = true;
+		if (results_queue_.size() >= kMaxCompletedBatches)
+			results_queue_.pop_front();
+		DetectionBatch batch;
+		batch.capture_ns = current.capture_ns;
+		batch.generation = current.generation;
+		batch.frame_id = current.frame_id;
+		batch.inference_ms = inference_ms;
+		batch.faces = faces;
+		results_queue_.push_back(std::move(batch));
 	}
 }

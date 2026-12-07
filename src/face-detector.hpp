@@ -12,6 +12,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -52,6 +53,8 @@ float compute_profile_risk(const std::array<FaceKeypoint, kBlazeFaceKeypointCoun
 struct DetectionBatch {
 	uint64_t capture_ns = 0;
 	uint64_t generation = 0;
+	uint64_t frame_id = 0;
+	float inference_ms = 0.0f;
 	std::vector<FaceDetection> faces;
 };
 
@@ -95,11 +98,12 @@ public:
 	// pre-transition detections are discarded. Returns the new generation id.
 	uint64_t invalidate();
 
-	// Replaces any frame still waiting: only the newest frame matters.
+	// Replaces any frame still waiting when `frame_id == 0` (zero-latency mode),
+	// or queues into a small bounded FIFO when `frame_id != 0` (lookahead mode).
 	void submit(const uint8_t *rgba, int width, int height, uint32_t stride, uint64_t capture_ns,
-		    uint64_t generation = 0);
+		    uint64_t generation = 0, uint64_t frame_id = 0);
 
-	// Moves out the newest result since the last call, if any.
+	// Moves out the next completed result since the last call, if any.
 	bool take_result(DetectionBatch &batch);
 
 	uint64_t detect_count() const { return detect_count_; }
@@ -115,19 +119,21 @@ private:
 	std::condition_variable wake_;
 	bool stopping_ = false;
 
+	struct PendingFrame {
+		std::vector<uint8_t> pixels;
+		int width = 0;
+		int height = 0;
+		uint64_t capture_ns = 0;
+		uint64_t generation = 1;
+		uint64_t frame_id = 0;
+	};
+
 	std::string model_path_;
 	bool model_changed_ = false;
 	uint64_t generation_ = 1;
 
-	std::vector<uint8_t> pending_;
-	int pending_width_ = 0;
-	int pending_height_ = 0;
-	uint64_t pending_capture_ns_ = 0;
-	uint64_t pending_generation_ = 1;
-	bool has_pending_ = false;
-
-	DetectionBatch result_;
-	bool has_result_ = false;
+	std::deque<PendingFrame> pending_queue_;
+	std::deque<DetectionBatch> results_queue_;
 
 	std::atomic<float> min_confidence_{0.5f};
 	std::atomic<uint64_t> detect_count_{0};

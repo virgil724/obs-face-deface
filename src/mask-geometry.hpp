@@ -33,10 +33,21 @@ constexpr float kFeatherSoft = 1.5f;
 constexpr float kFeatherTight = 1.2f;
 // Turned / side-profile faces widen the protective radius by up to +35%.
 constexpr float kProfileRadiusBoost = 0.35f;
+// Adaptive non-reversible privacy floors relative to the largest active face.
+constexpr float kMinBlurSigmaFaceRatio = 0.10f;
+constexpr float kMinMosaicBlockFaceRatio = 0.14f;
 
 inline float face_size_pixels(const TrackedFace &face, uint32_t width, uint32_t height)
 {
 	return std::max(face.width * width, face.height * height);
+}
+
+inline float max_face_size_pixels(const std::vector<TrackedFace> &faces, uint32_t width, uint32_t height)
+{
+	float max_px = 0.0f;
+	for (const TrackedFace &face : faces)
+		max_px = std::max(max_px, face_size_pixels(face, width, height));
+	return max_px;
 }
 
 inline float profile_scale_factor(const TrackedFace &face)
@@ -65,10 +76,30 @@ inline float blur_sigma_pixels(uint32_t width, float strength)
 	return static_cast<float>(width) / 50.0f * strength;
 }
 
+inline float adaptive_blur_sigma_pixels(uint32_t width, float strength, float max_face_px, bool adaptive_floor)
+{
+	const float base = blur_sigma_pixels(width, strength);
+	if (!adaptive_floor || max_face_px <= 0.0f)
+		return base;
+	return std::max(base, max_face_px * kMinBlurSigmaFaceRatio);
+}
+
 // Snapped so a whole number of blocks fits the longest side.
 inline float pixellate_block_pixels(uint32_t width, uint32_t height, float strength)
 {
 	const float maximum = static_cast<float>(std::max(width, height));
 	const float size = 20.0f * (maximum / 1920.0f) * (1.0f + 5.0f * strength);
 	return maximum / std::max(std::floor(maximum / size), 1.0f);
+}
+
+inline float adaptive_pixellate_block_pixels(uint32_t width, uint32_t height, float strength, float max_face_px,
+					     bool adaptive_floor)
+{
+	const float base = pixellate_block_pixels(width, height, strength);
+	if (!adaptive_floor || max_face_px <= 0.0f)
+		return base;
+	const float floor_block = max_face_px * kMinMosaicBlockFaceRatio;
+	const float target = std::max(base, floor_block);
+	const float maximum = static_cast<float>(std::max(width, height));
+	return maximum / std::max(std::floor(maximum / target), 1.0f);
 }

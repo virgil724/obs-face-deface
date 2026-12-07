@@ -383,7 +383,7 @@ void draw_filter_tile(HudRenderer &hud, float x, float y, float w, float h, cons
 
 const char *monitor_get_name(void *)
 {
-	return "Face Deface Safety Monitor";
+	return obs_module_text("SafetyMonitor");
 }
 
 uint32_t monitor_get_width(void *data)
@@ -552,17 +552,20 @@ void monitor_render(void *data, gs_effect_t *effect)
 obs_properties_t *monitor_properties(void *)
 {
 	obs_properties_t *props = obs_properties_create();
-	obs_properties_add_int(props, "width", "Width", kMinWidth, kMaxWidth, 16);
-	obs_properties_add_int(props, "height", "Height", kMinHeight, kMaxHeight, 16);
+	obs_properties_add_int(props, "width", obs_module_text("SafetyMonitor.Width"), kMinWidth, kMaxWidth, 16);
+	obs_properties_add_int(props, "height", obs_module_text("SafetyMonitor.Height"), kMinHeight, kMaxHeight, 16);
 
-	obs_property_t *filter_list = obs_properties_add_list(props, "target_filter", "Filter Instance",
-							      OBS_COMBO_TYPE_EDITABLE, OBS_COMBO_FORMAT_STRING);
-	obs_property_list_add_string(filter_list, "All Filters", "");
+	obs_property_t *filter_list =
+		obs_properties_add_list(props, "target_filter", obs_module_text("SafetyMonitor.TargetFilter"),
+					OBS_COMBO_TYPE_EDITABLE, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(filter_list, obs_module_text("SafetyMonitor.AllFilters"), "");
 	for (const FilterSafetySnapshot &s : SafetyMonitorHub::instance().snapshot_all())
 		obs_property_list_add_string(filter_list, s.instance_name.c_str(), s.instance_name.c_str());
 
-	obs_property_int_set_suffix(
-		obs_properties_add_int_slider(props, "stale_timeout_ms", "Stale Timeout", 500, 10000, 250), " ms");
+	obs_property_int_set_suffix(obs_properties_add_int_slider(props, "stale_timeout_ms",
+								  obs_module_text("SafetyMonitor.StaleTimeout"), 500,
+								  10000, 250),
+				    " ms");
 	return props;
 }
 

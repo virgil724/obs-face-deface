@@ -41,7 +41,10 @@ void LookaheadRing::configure(const LookaheadConfig &config)
 	const uint32_t effective = std::min(requested, max_delay_by_vram);
 	const uint32_t new_slot_count = effective == 0 ? 0u : effective + 1u;
 
-	const bool geometry_changed = (new_slot_count != slot_count_) || (effective != effective_delay_frames_);
+	const bool res_changed =
+		(sanitized.frame_width != config_.frame_width) || (sanitized.frame_height != config_.frame_height);
+	const bool geometry_changed =
+		(new_slot_count != slot_count_) || (effective != effective_delay_frames_) || res_changed;
 
 	config_ = sanitized;
 	requested_delay_frames_ = requested;
@@ -165,6 +168,7 @@ LookaheadReleaseDecision LookaheadRing::pop_release()
 
 	if (oldest.has_detection) {
 		out.faces = oldest.detections;
+		out.exact_face_count = static_cast<uint32_t>(oldest.detections.size());
 		out.union_frames_used = 1;
 	} else {
 		++missed_deadlines_;

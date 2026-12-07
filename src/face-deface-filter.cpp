@@ -1,8 +1,9 @@
 /*
  * OBS video filter that masks faces, following Moblin's FaceEffect:
  *
- *   input -> privacy image (blur / pixellate / solid / replacement)
- *   input + privacy + radial face mask -> output
+ *   input -> optional GPU lookahead ring -> privacy image (blur / pixellate /
+ *            solid / solid-core / clean-plate / replacement)
+ *   input + privacy + union(dynamic face mask, static exclusion zones) -> output
  *
  * Detection runs on a worker thread from a small, asynchronously read back copy
  * of the input, so the graphics thread never waits for the CPU or the model.
@@ -10,7 +11,11 @@
 
 #include "face-detector.hpp"
 #include "face-tracker.hpp"
+#include "lookahead-ring.hpp"
 #include "mask-geometry.hpp"
+#include "motion-tripwire.hpp"
+#include "safety-monitor.hpp"
+#include "static-zones.hpp"
 
 #include <obs-module.h>
 #include <graphics/image-file.h>
@@ -26,6 +31,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -36,7 +42,16 @@
 
 namespace {
 
-enum class MaskType : long long { Blur = 0, Pixelate = 1, Solid = 2, Icon = 3, Background = 4, Source = 5 };
+enum class MaskType : long long {
+	Blur = 0,
+	Pixelate = 1,
+	Solid = 2,
+	Icon = 3,
+	Background = 4,
+	Source = 5,
+	SolidCore = 6,
+	CleanPlate = 7,
+};
 
 bool is_sticker(MaskType type)
 {
@@ -57,14 +72,19 @@ constexpr uint64_t kSourceLookupIntervalNs = 1000000000ULL;
 constexpr uint32_t kPostTransitionRequiredDetections = 2;
 constexpr uint32_t kOpaqueBlackRgba = 0xFF000000u;
 
-// A staged texture is ready to map without stalling after two frames.
+// A staged texture is ready to map without stalling after two frames (or one frame
+// for short lookahead windows so detection finishes before the ring deadline).
 constexpr uint64_t kReadbackDelayFrames = 2;
+
+using GpuLookaheadPool =
+	LookaheadSlotPool<gs_texrender_t *, gs_texrender_t *(*)(), void (*)(gs_texrender_t *)>;
 
 struct StageSlot {
 	gs_stagesurf_t *surface = nullptr;
 	uint64_t frame = 0;
 	uint64_t capture_ns = 0;
 	uint64_t generation = 0;
+	uint64_t frame_id = 0;
 	bool pending = false;
 };
 
@@ -73,12 +93,15 @@ struct StageSlot {
 struct FilterSettings {
 	MaskType mask_type = MaskType::Blur;
 	float strength = 1.0f;
+	bool adaptive_floor = true;
 	uint32_t solid_color = kOpaqueBlackRgba;
+	float core_threshold = 0.45f;
 	float mask_scale = 1.0f;
 	bool invert = false;
 	bool fail_closed = true;
 	bool cover_no_face = false;
 	bool backing_mask = true;
+	float min_confidence = 0.5f;
 	uint64_t interval_ns = 0;
 	uint32_t hold_ms = 500;
 	float sticker_offset_x = 0.0f;
@@ -87,6 +110,20 @@ struct FilterSettings {
 	std::string sticker_wanted_uuid;
 	std::string icon_wanted_path;
 	std::string background_wanted_path;
+
+	// P1: Lookahead ring buffer.
+	uint32_t lookahead_delay_ms = 0;
+	bool lookahead_union = true;
+
+	// P1: Motion tripwire.
+	bool motion_tripwire = false;
+	int motion_sensitivity = 50;
+	uint32_t motion_recovery_frames = 4;
+
+	// P1: Static exclusion zones & static PNG mask.
+	StaticZonesConfig static_zones;
+	std::string static_mask_wanted_path;
+
 	uint64_t revision = 0;
 };
 
@@ -104,26 +141,65 @@ struct Filter {
 	gs_eparam_t *param_inner_ratio = nullptr;
 	gs_eparam_t *param_invert = nullptr;
 
+	// P1 effect uniforms.
+	gs_eparam_t *param_clean_plate = nullptr;
+	gs_eparam_t *param_static_mask_tex = nullptr;
+	gs_eparam_t *param_solid_core_color = nullptr;
+	gs_eparam_t *param_core_threshold = nullptr;
+	gs_eparam_t *param_max_face_px = nullptr;
+	gs_eparam_t *param_min_block_face_ratio = nullptr;
+	gs_eparam_t *param_clean_plate_opacity = nullptr;
+	std::array<gs_eparam_t *, kMaxStaticZones> param_zone_rects{};
+	gs_eparam_t *param_has_static_mask_tex = nullptr;
+	gs_eparam_t *param_static_mask_use_alpha = nullptr;
+	gs_eparam_t *param_static_mask_threshold = nullptr;
+	gs_eparam_t *param_static_mask_invert = nullptr;
+
 	gs_texrender_t *input_render = nullptr;
 	gs_texrender_t *detect_render = nullptr;
 	gs_texrender_t *mask_render = nullptr;
+	gs_texrender_t *mask_union_render = nullptr;
 	gs_texrender_t *privacy_render = nullptr;
 	gs_texrender_t *blur_horizontal = nullptr;
 	gs_texrender_t *output_render = nullptr;
+	gs_texrender_t *clean_plate_render = nullptr;
 	std::array<gs_texrender_t *, kMaxBlurLevels> blur_levels{};
 
 	// Per-tick output cache for Studio Mode (Preview + Program) so a single tick
-	// never double-renders or double-stages frames.
+	// never double-renders, double-stages, or double-advances the lookahead ring.
 	bool processed_frame = false;
 	uint32_t output_width = 0;
 	uint32_t output_height = 0;
 
-	std::array<StageSlot, 3> stages;
+	std::array<StageSlot, 4> stages;
 	size_t stage_write = 0;
 	uint32_t stage_width = 0;
 	uint32_t stage_height = 0;
 	uint64_t frame = 0;
 	uint64_t last_stage_ns = 0;
+
+	// P1: GPU lookahead ring buffer (graphics thread only).
+	std::unique_ptr<GpuLookaheadPool> lookahead_pool;
+	uint64_t last_ring_frame = 0;
+	LookaheadReleaseDecision last_release_dec{};
+	bool was_lookahead_active = false;
+	std::atomic<float> effective_delay_ms{0.0f};
+	std::atomic<bool> vram_clamped{false};
+	std::atomic<uint32_t> live_width{0};
+	std::atomic<uint32_t> live_height{0};
+
+	// P1: Motion tripwire (graphics thread only).
+	MotionTripwire tripwire;
+
+	// P1: Clean-plate inpainting snapshot (graphics thread, triggered by UI buttons).
+	bool clean_plate_valid = false;
+	uint32_t clean_plate_width = 0;
+	uint32_t clean_plate_height = 0;
+	std::atomic<bool> capture_clean_plate_pending{false};
+	std::atomic<bool> clear_clean_plate_pending{false};
+	std::atomic<bool> clean_plate_info_valid{false};
+	std::atomic<uint32_t> clean_plate_info_width{0};
+	std::atomic<uint32_t> clean_plate_info_height{0};
 
 	// State-transition tracking (graphics thread, signaled via atomic from UI callbacks).
 	uint32_t last_width = 0;
@@ -138,13 +214,21 @@ struct Filter {
 
 	std::unique_ptr<DetectionWorker> worker;
 	FaceTracker tracker;
+	FaceTracker release_tracker;
+
+	// P1: Safety Monitor telemetry state (graphics thread).
+	float last_inference_ms = 0.0f;
+	float last_min_face_score = 1.0f;
+	std::string last_published_name;
 
 	// Loaded images are owned exclusively by the video/graphics thread so
 	// gs_image_file_tick / filter_render never race with filter_update.
 	gs_image_file_t icon = {};
 	gs_image_file_t background = {};
+	gs_image_file_t static_mask_image = {};
 	std::string icon_path;
 	std::string background_path;
+	std::string static_mask_path;
 
 	// Another OBS source drawn on each face. Only the video/graphics thread touches
 	// the reference.
@@ -193,6 +277,58 @@ std::string mediapipe_dll_path()
 	return utf8;
 }
 
+float current_video_fps()
+{
+	obs_video_info ovi = {};
+	if (obs_get_video_info(&ovi) && ovi.fps_den > 0 && ovi.fps_num > 0)
+		return static_cast<float>(ovi.fps_num) / static_cast<float>(ovi.fps_den);
+	return 60.0f;
+}
+
+std::string format_delay_info(uint32_t target_delay_ms, uint32_t width, uint32_t height)
+{
+	LookaheadConfig cfg;
+	cfg.target_delay_ms = target_delay_ms;
+	cfg.fps = current_video_fps();
+	cfg.frame_width = width > 0 ? width : 1920u;
+	cfg.frame_height = height > 0 ? height : 1080u;
+	cfg.bytes_per_pixel = 4;
+	cfg.max_vram_bytes = LookaheadConfig::kDefaultMaxVramBytes;
+
+	LookaheadRing preview(cfg);
+	const float eff_ms = preview.effective_delay_ms();
+	char buf[256];
+	if (preview.is_bypassed()) {
+		if (preview.vram_clamped()) {
+			std::snprintf(buf, sizeof(buf), obs_module_text("LookaheadDelay.InfoClampedZero"),
+				      cfg.frame_width, cfg.frame_height);
+		} else {
+			std::snprintf(buf, sizeof(buf), "%s", obs_module_text("LookaheadDelay.InfoZero"));
+		}
+	} else if (preview.vram_clamped()) {
+		std::snprintf(buf, sizeof(buf), obs_module_text("LookaheadDelay.InfoClamped"),
+			      static_cast<double>(eff_ms), preview.effective_delay_frames(),
+			      static_cast<int>(std::lround(eff_ms)));
+	} else {
+		std::snprintf(buf, sizeof(buf), obs_module_text("LookaheadDelay.InfoActive"),
+			      static_cast<double>(eff_ms), preview.effective_delay_frames(),
+			      static_cast<int>(std::lround(eff_ms)));
+	}
+	return buf;
+}
+
+std::string format_clean_plate_status(const Filter *f)
+{
+	if (f && f->clean_plate_info_valid.load(std::memory_order_acquire)) {
+		char buf[160];
+		std::snprintf(buf, sizeof(buf), obs_module_text("CleanPlate.StatusReady"),
+			      f->clean_plate_info_width.load(std::memory_order_relaxed),
+			      f->clean_plate_info_height.load(std::memory_order_relaxed));
+		return buf;
+	}
+	return obs_module_text("CleanPlate.StatusMissing");
+}
+
 gs_texrender_t *ensure_texrender(gs_texrender_t *&render)
 {
 	if (!render)
@@ -235,11 +371,27 @@ gs_texture_t *downscale(gs_texrender_t *&render, gs_texture_t *source, uint32_t 
 	});
 }
 
+gs_texture_t *copy_texture_to(gs_texrender_t *render, gs_texture_t *source, uint32_t width, uint32_t height)
+{
+	if (!render || !source)
+		return nullptr;
+	gs_texrender_reset(render);
+	if (!gs_texrender_begin(render, width, height))
+		return nullptr;
+	gs_ortho(0.0f, static_cast<float>(width), 0.0f, static_cast<float>(height), -100.0f, 100.0f);
+	gs_effect_t *base = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	gs_effect_set_texture(gs_effect_get_param_by_name(base, "image"), source);
+	draw_technique(base, "Draw", source, width, height);
+	gs_texrender_end(render);
+	return gs_texrender_get_texture(render);
+}
+
 // Halves until the remaining sigma fits the shader's fixed kernel, then blurs
 // each axis at that low resolution. The composite upsamples bilinearly.
-gs_texture_t *render_blur(Filter *f, gs_texture_t *input, uint32_t width, uint32_t height, float strength)
+gs_texture_t *render_blur(Filter *f, gs_texture_t *input, uint32_t width, uint32_t height, float strength,
+			  float max_face_px, bool adaptive_floor)
 {
-	float sigma = blur_sigma_pixels(width, strength);
+	float sigma = adaptive_blur_sigma_pixels(width, strength, max_face_px, adaptive_floor);
 	gs_texture_t *current = input;
 	uint32_t w = width;
 	uint32_t h = height;
@@ -281,14 +433,20 @@ gs_texture_t *render_blur(Filter *f, gs_texture_t *input, uint32_t width, uint32
 	});
 }
 
-gs_texture_t *render_pixelate(Filter *f, gs_texture_t *input, uint32_t width, uint32_t height)
+gs_texture_t *render_pixelate(Filter *f, gs_texture_t *input, uint32_t width, uint32_t height, float max_face_px)
 {
 	return render_to(f->privacy_render, width, height, [&] {
 		gs_effect_set_texture(f->param_image, input);
 		set_float2(f->param_image_size, static_cast<float>(width), static_cast<float>(height));
 		gs_effect_set_float(f->param_block_size,
 				    pixellate_block_pixels(width, height, f->active_settings.strength));
-		draw_technique(f->effect, "Pixellate", input, width, height);
+		if (f->active_settings.adaptive_floor && f->param_max_face_px && f->param_min_block_face_ratio) {
+			gs_effect_set_float(f->param_max_face_px, max_face_px);
+			gs_effect_set_float(f->param_min_block_face_ratio, kMinMosaicBlockFaceRatio);
+			draw_technique(f->effect, "PixellateAdaptive", input, width, height);
+		} else {
+			draw_technique(f->effect, "Pixellate", input, width, height);
+		}
 	});
 }
 
@@ -328,24 +486,28 @@ gs_texture_t *render_background_to(gs_texrender_t *&target, const gs_image_file_
 	});
 }
 
-gs_texture_t *render_privacy(Filter *f, gs_texture_t *input, uint32_t width, uint32_t height)
+gs_texture_t *render_privacy(Filter *f, gs_texture_t *input, uint32_t width, uint32_t height, float max_face_px)
 {
 	switch (f->active_settings.mask_type) {
 	case MaskType::Pixelate:
-		return render_pixelate(f, input, width, height);
+		return render_pixelate(f, input, width, height, max_face_px);
 	case MaskType::Solid:
+	case MaskType::SolidCore:
 		return render_solid_to(f->privacy_render, f->active_settings.solid_color);
 	case MaskType::Background:
 		if (f->background.texture && f->background.cx > 0 && f->background.cy > 0)
 			return render_background_to(f->privacy_render, f->background, width, height);
-		return render_blur(f, input, width, height, kFallbackBlurStrength);
+		return render_blur(f, input, width, height, kFallbackBlurStrength, max_face_px, true);
+	case MaskType::CleanPlate:
 	case MaskType::Icon:
 	case MaskType::Source:
-		return render_blur(f, input, width, height, kFallbackBlurStrength);
+		// Fallback protective blur (CleanPlate enters here only if no clean plate is captured).
+		return render_blur(f, input, width, height, kFallbackBlurStrength, max_face_px, true);
 	case MaskType::Blur:
 		break;
 	}
-	return render_blur(f, input, width, height, f->active_settings.strength);
+	return render_blur(f, input, width, height, f->active_settings.strength, max_face_px,
+			   f->active_settings.adaptive_floor);
 }
 
 float mask_feather(MaskType type)
@@ -353,20 +515,21 @@ float mask_feather(MaskType type)
 	return type == MaskType::Background || is_sticker(type) ? kFeatherTight : kFeatherSoft;
 }
 
-gs_texture_t *render_mask(Filter *f, const std::vector<TrackedFace> &faces, bool cover_all, uint32_t width,
-			  uint32_t height)
+gs_texture_t *render_mask(Filter *f, const std::vector<TrackedFace> &faces, bool cover_all, bool has_static_zones,
+			  bool has_static_tex, uint32_t width, uint32_t height)
 {
 	const uint32_t mask_w = std::max(width / kMaskDivisor, 1u);
 	const uint32_t mask_h = std::max(height / kMaskDivisor, 1u);
 	const float feather = mask_feather(f->active_settings.mask_type);
 
-	return render_to(f->mask_render, mask_w, mask_h, [&] {
+	gs_texture_t *dynamic_mask = render_to(f->mask_render, mask_w, mask_h, [&] {
 		vec4 clear;
 		vec4_set(&clear, cover_all ? 1.0f : 0.0f, 0.0f, 0.0f, 1.0f);
 		gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
-		if (cover_all)
+		if (cover_all || faces.empty())
 			return;
 
+		gs_blend_state_push();
 		gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 		gs_enable_blending(true);
 		gs_effect_set_float(f->param_inner_ratio, 1.0f / feather);
@@ -382,21 +545,57 @@ gs_texture_t *render_mask(Filter *f, const std::vector<TrackedFace> &faces, bool
 			draw_technique(f->effect, "FaceMask", nullptr, side, side);
 			gs_matrix_pop();
 		}
+		gs_blend_state_pop();
+	});
+
+	if (!dynamic_mask || cover_all || !has_static_zones)
+		return dynamic_mask;
+
+	const PackedStaticZoneUniforms u = f->active_settings.static_zones.pack_uniforms();
+	const StaticMaskImageConfig &img_cfg = f->active_settings.static_zones.mask_image();
+	return render_to(f->mask_union_render, width, height, [&] {
+		gs_effect_set_texture(f->param_mask, dynamic_mask);
+		for (size_t i = 0; i < kMaxStaticZones; ++i) {
+			vec4 rect;
+			vec4_set(&rect, u.rects[i][0], u.rects[i][1], u.rects[i][2], u.rects[i][3]);
+			gs_effect_set_vec4(f->param_zone_rects[i], &rect);
+		}
+		gs_effect_set_texture(f->param_static_mask_tex,
+				      has_static_tex ? f->static_mask_image.texture : dynamic_mask);
+		gs_effect_set_float(f->param_has_static_mask_tex, has_static_tex ? 1.0f : 0.0f);
+		gs_effect_set_float(f->param_static_mask_use_alpha, img_cfg.use_alpha_channel ? 1.0f : 0.0f);
+		gs_effect_set_float(f->param_static_mask_threshold, img_cfg.alpha_threshold);
+		gs_effect_set_float(f->param_static_mask_invert, img_cfg.invert ? 1.0f : 0.0f);
+		draw_technique(f->effect, "StaticZonesUnion", dynamic_mask, width, height);
 	});
 }
 
 // Draws to the active render target with sRGB handling like obs_source_process_filter_end.
-void draw_output(Filter *f, gs_texture_t *input, gs_texture_t *privacy, gs_texture_t *mask, bool invert, uint32_t width,
-		 uint32_t height)
+void draw_output(Filter *f, gs_texture_t *input, gs_texture_t *privacy, gs_texture_t *clean_plate, gs_texture_t *mask,
+		 bool use_solid_core, bool use_clean_plate, bool invert, uint32_t width, uint32_t height)
 {
 	const bool previous_srgb = gs_framebuffer_srgb_enabled();
 	gs_enable_framebuffer_srgb(true);
 
 	gs_effect_set_texture_srgb(f->param_image, input);
-	gs_effect_set_texture_srgb(f->param_privacy, privacy);
 	gs_effect_set_texture(f->param_mask, mask);
 	gs_effect_set_float(f->param_invert, invert ? 1.0f : 0.0f);
-	draw_technique(f->effect, "Composite", input, width, height);
+
+	if (use_solid_core) {
+		vec4 core_color;
+		vec4_from_rgba_srgb(&core_color, f->active_settings.solid_color | 0xFF000000u);
+		gs_effect_set_vec4(f->param_solid_core_color, &core_color);
+		gs_effect_set_float(f->param_core_threshold, f->active_settings.core_threshold);
+		draw_technique(f->effect, "SolidCoreFeathered", input, width, height);
+	} else if (use_clean_plate && clean_plate) {
+		gs_effect_set_texture_srgb(f->param_clean_plate, clean_plate);
+		gs_effect_set_float(f->param_core_threshold, f->active_settings.core_threshold);
+		gs_effect_set_float(f->param_clean_plate_opacity, 1.0f);
+		draw_technique(f->effect, "CleanPlateComposite", input, width, height);
+	} else {
+		gs_effect_set_texture_srgb(f->param_privacy, privacy);
+		draw_technique(f->effect, "Composite", input, width, height);
+	}
 
 	gs_enable_framebuffer_srgb(previous_srgb);
 }
@@ -605,8 +804,18 @@ void release_stages(Filter *f)
 	f->stage_write = 0;
 }
 
-// Immediately flushes staging buffers, resets tracker & worker epoch, and latches
-// fail-closed cover_all until K fresh post-transition detections arrive.
+void invalidate_clean_plate(Filter *f)
+{
+	f->clean_plate_valid = false;
+	f->clean_plate_width = 0;
+	f->clean_plate_height = 0;
+	f->clean_plate_info_valid.store(false, std::memory_order_release);
+	f->clean_plate_info_width.store(0, std::memory_order_relaxed);
+	f->clean_plate_info_height.store(0, std::memory_order_relaxed);
+}
+
+// Immediately flushes staging buffers, lookahead ring, tracker & worker epoch,
+// and latches fail-closed cover_all until K fresh post-transition detections arrive.
 void reset_detection_pipeline(Filter *f)
 {
 	release_stages(f);
@@ -614,24 +823,32 @@ void reset_detection_pipeline(Filter *f)
 	f->stage_height = 0;
 	f->last_stage_ns = 0;
 	f->tracker.reset();
+	f->release_tracker.reset();
+	if (f->lookahead_pool)
+		f->lookahead_pool->ring().clear();
+	f->last_release_dec = {};
+	f->last_ring_frame = 0;
 	f->expected_generation = f->worker->invalidate();
 	f->fresh_detections = 0;
 	f->transition_latched = true;
 	f->transition_reset_pending.store(false, std::memory_order_release);
 }
 
-void submit_ready_stages(Filter *f)
+void submit_ready_stages(Filter *f, uint64_t readback_delay)
 {
 	for (StageSlot &slot : f->stages) {
-		if (!slot.pending || f->frame < slot.frame + kReadbackDelayFrames)
+		if (!slot.pending || f->frame < slot.frame + readback_delay)
 			continue;
 		if (slot.generation == f->expected_generation && slot.surface) {
 			uint8_t *data = nullptr;
 			uint32_t stride = 0;
 			if (gs_stagesurface_map(slot.surface, &data, &stride)) {
+				// Evaluate motion-spike tripwire directly on the staged 640px frame (<0.01 ms).
+				f->tripwire.update(data, static_cast<int>(f->stage_width),
+						   static_cast<int>(f->stage_height), stride, 4);
 				f->worker->submit(data, static_cast<int>(f->stage_width),
 						  static_cast<int>(f->stage_height), stride, slot.capture_ns,
-						  slot.generation);
+						  slot.generation, slot.frame_id);
 				gs_stagesurface_unmap(slot.surface);
 			}
 		}
@@ -641,11 +858,12 @@ void submit_ready_stages(Filter *f)
 
 // Copies a small version of the input toward the CPU. The result is picked up by
 // submit_ready_stages on a later frame, so no call here waits on the GPU.
-void stage_detection_frame(Filter *f, gs_texture_t *input, uint32_t width, uint32_t height, uint64_t now_ns)
+void stage_detection_frame(Filter *f, gs_texture_t *input, uint32_t width, uint32_t height, uint64_t now_ns,
+			   uint64_t frame_id, bool bypass_interval)
 {
-	// During a post-transition latch, bypass interval throttling so K fresh
-	// detections complete as fast as possible.
-	if (!f->transition_latched && f->last_stage_ns != 0 &&
+	// Bypass interval throttling during post-transition latch, motion-trip recovery,
+	// or active lookahead buffering (every ring frame requires an exact detection).
+	if (!bypass_interval && !f->transition_latched && f->last_stage_ns != 0 &&
 	    now_ns - f->last_stage_ns < f->active_settings.interval_ns)
 		return;
 
@@ -673,6 +891,7 @@ void stage_detection_frame(Filter *f, gs_texture_t *input, uint32_t width, uint3
 	slot.frame = f->frame;
 	slot.capture_ns = now_ns;
 	slot.generation = f->expected_generation;
+	slot.frame_id = frame_id;
 	slot.pending = true;
 	f->stage_write = (f->stage_write + 1) % f->stages.size();
 	f->last_stage_ns = now_ns;
@@ -720,12 +939,25 @@ void load_image(gs_image_file_t &image, std::string &loaded_path, const std::str
 		blog(LOG_WARNING, LOG_PREFIX "cannot load image %s", path.c_str());
 }
 
+void apply_motion_tripwire_settings(Filter *f)
+{
+	MotionTripwireConfig tw_cfg;
+	tw_cfg.enabled = f->active_settings.motion_tripwire;
+	tw_cfg.threshold = MotionTripwireConfig::threshold_from_sensitivity(
+		static_cast<float>(f->active_settings.motion_sensitivity) / 100.0f);
+	tw_cfg.stable_frames_required = f->active_settings.motion_recovery_frames;
+	f->tripwire.configure(tw_cfg);
+}
+
 bool sync_settings(Filter *f)
 {
-	std::lock_guard<std::mutex> lock(f->settings_mutex);
-	if (f->pending_settings.revision == f->active_settings.revision)
-		return false;
-	f->active_settings = f->pending_settings;
+	{
+		std::lock_guard<std::mutex> lock(f->settings_mutex);
+		if (f->pending_settings.revision == f->active_settings.revision)
+			return false;
+		f->active_settings = f->pending_settings;
+	}
+	apply_motion_tripwire_settings(f);
 	return true;
 }
 
@@ -733,6 +965,7 @@ void ensure_images_loaded(Filter *f, bool in_graphics)
 {
 	load_image(f->icon, f->icon_path, f->active_settings.icon_wanted_path, in_graphics);
 	load_image(f->background, f->background_path, f->active_settings.background_wanted_path, in_graphics);
+	load_image(f->static_mask_image, f->static_mask_path, f->active_settings.static_mask_wanted_path, in_graphics);
 }
 
 void tick_animated_image(gs_image_file_t &image, uint64_t elapsed_ns)
@@ -744,6 +977,67 @@ void tick_animated_image(gs_image_file_t &image, uint64_t elapsed_ns)
 		gs_image_file_update_texture(&image);
 		obs_leave_graphics();
 	}
+}
+
+void publish_safety_snapshot(Filter *f, uint32_t width, uint32_t height, uint64_t now_ns, bool panic_active,
+			     bool cover_all, bool detection_stale, bool ring_fail_closed, bool has_static_zones,
+			     bool mask_active, const std::vector<TrackedFace> &faces)
+{
+	obs_source_t *parent = obs_filter_get_parent(f->source);
+	const char *raw_name = parent ? obs_source_get_name(parent) : obs_source_get_name(f->source);
+	std::string name = (raw_name && *raw_name) ? raw_name : "Face Deface";
+	if (!f->last_published_name.empty() && f->last_published_name != name)
+		SafetyMonitorHub::instance().remove(f->last_published_name);
+	f->last_published_name = name;
+
+	bool edge_warning = false;
+	for (const TrackedFace &face : faces) {
+		const float half_w = face.width * 0.5f;
+		const float half_h = face.height * 0.5f;
+		if (face.profile_risk >= 0.65f || face.cx - half_w < 0.04f || face.cx + half_w > 0.96f ||
+		    face.cy - half_h < 0.04f || face.cy + half_h > 0.96f) {
+			edge_warning = true;
+			break;
+		}
+	}
+	const bool low_conf = !faces.empty() && (f->last_min_face_score < f->active_settings.min_confidence + 0.12f);
+
+	uint32_t flags = kSafetyFlagNone;
+	if (!panic_active && !cover_all && !detection_stale && !ring_fail_closed)
+		flags |= kSafetyFlagLocked;
+	if (panic_active)
+		flags |= kSafetyFlagPanic;
+	if (f->tripwire.is_latched())
+		flags |= kSafetyFlagMotionTrip;
+	if (ring_fail_closed || (f->active_settings.fail_closed && (detection_stale || f->transition_latched)))
+		flags |= kSafetyFlagFailClosed;
+	if (!panic_active && !f->active_settings.fail_closed && detection_stale)
+		flags |= kSafetyFlagUnmasked;
+	if (!panic_active && !cover_all && low_conf)
+		flags |= kSafetyFlagLowConfidence;
+	if (!panic_active && !cover_all && edge_warning)
+		flags |= kSafetyFlagEdgeWarning;
+	if (f->lookahead_pool && f->lookahead_pool->ring().vram_clamped())
+		flags |= kSafetyFlagVramClamped;
+	if (has_static_zones)
+		flags |= kSafetyFlagStaticZones;
+
+	FilterSafetySnapshot snap;
+	snap.instance_name = std::move(name);
+	snap.flags = flags;
+	snap.state = compute_safety_state(flags);
+	snap.face_count = static_cast<uint32_t>(faces.size());
+	snap.effective_delay_ms = f->lookahead_pool ? f->lookahead_pool->ring().effective_delay_ms() : 0.0f;
+	snap.ring_fill_ratio = f->lookahead_pool ? f->lookahead_pool->ring().fill_ratio() : 0.0f;
+	snap.inference_ms = f->last_inference_ms;
+	snap.min_confidence = f->last_min_face_score;
+	snap.motion_diff = f->tripwire.last_diff();
+	snap.frame_width = width;
+	snap.frame_height = height;
+	snap.mask_active = mask_active;
+	snap.updated_ns = now_ns;
+
+	SafetyMonitorHub::instance().publish(snap);
 }
 
 std::string module_file(const char *name)
@@ -784,6 +1078,13 @@ void unregister_panic_hotkey(Filter *f)
 	}
 	if (id != OBS_INVALID_HOTKEY_ID)
 		obs_hotkey_unregister(id);
+}
+
+std::string zone_prop_key(size_t index, const char *suffix)
+{
+	char buf[48];
+	std::snprintf(buf, sizeof(buf), "static_zone_%zu_%s", index + 1, suffix);
+	return buf;
 }
 
 // ---- obs_source_info callbacks ----
@@ -830,17 +1131,52 @@ void filter_update(void *data, obs_data_t *settings)
 	FilterSettings next;
 	next.mask_type = static_cast<MaskType>(obs_data_get_int(settings, "mask_type"));
 	next.strength = static_cast<float>(obs_data_get_int(settings, "strength")) / 100.0f;
+	next.adaptive_floor = obs_data_get_bool(settings, "adaptive_floor");
 	next.solid_color = static_cast<uint32_t>(obs_data_get_int(settings, "solid_color"));
+	next.core_threshold =
+		std::clamp(static_cast<float>(obs_data_get_int(settings, "core_threshold")) / 100.0f, 0.05f, 0.95f);
 	next.mask_scale = static_cast<float>(obs_data_get_int(settings, "mask_scale")) / 100.0f;
 	next.invert = obs_data_get_bool(settings, "invert");
 	next.fail_closed = obs_data_get_bool(settings, "fail_closed");
 	next.cover_no_face = obs_data_get_bool(settings, "cover_no_face");
 	next.backing_mask = obs_data_get_bool(settings, "backing_mask");
+	next.min_confidence = static_cast<float>(obs_data_get_int(settings, "confidence")) / 100.0f;
 	next.interval_ns = static_cast<uint64_t>(obs_data_get_int(settings, "detection_interval")) * 1000000ULL;
 	next.hold_ms = static_cast<uint32_t>(obs_data_get_int(settings, "hold_ms"));
 	next.sticker_offset_x = static_cast<float>(obs_data_get_int(settings, "sticker_offset_x")) / 100.0f;
 	next.sticker_offset_y = static_cast<float>(obs_data_get_int(settings, "sticker_offset_y")) / 100.0f;
 	next.sticker_rotate = obs_data_get_bool(settings, "sticker_rotate");
+
+	// P1: Lookahead ring buffer.
+	next.lookahead_delay_ms = static_cast<uint32_t>(std::clamp<long long>(
+		obs_data_get_int(settings, "lookahead_delay_ms"), 0, LookaheadConfig::kMaxDelayMs));
+	next.lookahead_union = obs_data_get_bool(settings, "lookahead_union");
+
+	// P1: Motion tripwire.
+	next.motion_tripwire = obs_data_get_bool(settings, "motion_tripwire");
+	next.motion_sensitivity = static_cast<int>(
+		std::clamp<long long>(obs_data_get_int(settings, "motion_tripwire_sensitivity"), 0, 100));
+	next.motion_recovery_frames = static_cast<uint32_t>(
+		std::clamp<long long>(obs_data_get_int(settings, "motion_tripwire_recovery"), 1, 30));
+
+	// P1: Static exclusion zones (4 rects + optional PNG mask).
+	for (size_t i = 0; i < kMaxStaticZones; ++i) {
+		StaticZone z;
+		z.enabled = obs_data_get_bool(settings, zone_prop_key(i, "enabled").c_str());
+		z.x = static_cast<float>(obs_data_get_int(settings, zone_prop_key(i, "x").c_str())) / 100.0f;
+		z.y = static_cast<float>(obs_data_get_int(settings, zone_prop_key(i, "y").c_str())) / 100.0f;
+		z.w = static_cast<float>(obs_data_get_int(settings, zone_prop_key(i, "w").c_str())) / 100.0f;
+		z.h = static_cast<float>(obs_data_get_int(settings, zone_prop_key(i, "h").c_str())) / 100.0f;
+		next.static_zones.set_zone(i, z);
+	}
+	const char *static_mask = obs_data_get_string(settings, "static_mask_path");
+	next.static_mask_wanted_path = static_mask ? static_mask : "";
+	StaticMaskImageConfig img_cfg;
+	img_cfg.enabled = !next.static_mask_wanted_path.empty();
+	img_cfg.file_path = next.static_mask_wanted_path;
+	img_cfg.use_alpha_channel = obs_data_get_bool(settings, "static_mask_use_alpha");
+	img_cfg.invert = obs_data_get_bool(settings, "static_mask_invert");
+	next.static_zones.set_mask_image(img_cfg);
 
 	if (next.mask_type == MaskType::Icon) {
 		std::string icon_path = obs_data_get_string(settings, "icon_path");
@@ -854,7 +1190,8 @@ void filter_update(void *data, obs_data_t *settings)
 		next.background_wanted_path = obs_data_get_string(settings, "background_path");
 
 	f->tracker.set_hold_ms(next.hold_ms);
-	f->worker->set_min_confidence(static_cast<float>(obs_data_get_int(settings, "confidence")) / 100.0f);
+	f->release_tracker.set_hold_ms(next.hold_ms);
+	f->worker->set_min_confidence(next.min_confidence);
 
 	const bool use_short = std::strcmp(obs_data_get_string(settings, "model"), kModelShort) == 0;
 	const std::string model =
@@ -879,6 +1216,9 @@ void *filter_create(obs_data_t *settings, obs_source_t *source)
 	f->worker = std::make_unique<DetectionWorker>(mediapipe_dll_path(), [](const std::string &error) {
 		blog(LOG_ERROR, LOG_PREFIX "%s", error.c_str());
 	});
+	f->lookahead_pool = std::make_unique<GpuLookaheadPool>(
+		[]() -> gs_texrender_t * { return gs_texrender_create(GS_RGBA, GS_ZS_NONE); },
+		[](gs_texrender_t *r) { gs_texrender_destroy(r); });
 
 	const std::string effect_path = module_file("effects/face-mask.effect");
 	obs_enter_graphics();
@@ -894,6 +1234,22 @@ void *filter_create(obs_data_t *settings, obs_source_t *source)
 		f->param_block_size = gs_effect_get_param_by_name(f->effect, "block_size");
 		f->param_inner_ratio = gs_effect_get_param_by_name(f->effect, "inner_ratio");
 		f->param_invert = gs_effect_get_param_by_name(f->effect, "invert");
+
+		f->param_clean_plate = gs_effect_get_param_by_name(f->effect, "clean_plate");
+		f->param_static_mask_tex = gs_effect_get_param_by_name(f->effect, "static_mask_tex");
+		f->param_solid_core_color = gs_effect_get_param_by_name(f->effect, "solid_core_color");
+		f->param_core_threshold = gs_effect_get_param_by_name(f->effect, "core_threshold");
+		f->param_max_face_px = gs_effect_get_param_by_name(f->effect, "max_face_px");
+		f->param_min_block_face_ratio = gs_effect_get_param_by_name(f->effect, "min_block_face_ratio");
+		f->param_clean_plate_opacity = gs_effect_get_param_by_name(f->effect, "clean_plate_opacity");
+		f->param_zone_rects[0] = gs_effect_get_param_by_name(f->effect, "zone_rect_0");
+		f->param_zone_rects[1] = gs_effect_get_param_by_name(f->effect, "zone_rect_1");
+		f->param_zone_rects[2] = gs_effect_get_param_by_name(f->effect, "zone_rect_2");
+		f->param_zone_rects[3] = gs_effect_get_param_by_name(f->effect, "zone_rect_3");
+		f->param_has_static_mask_tex = gs_effect_get_param_by_name(f->effect, "has_static_mask_tex");
+		f->param_static_mask_use_alpha = gs_effect_get_param_by_name(f->effect, "static_mask_use_alpha");
+		f->param_static_mask_threshold = gs_effect_get_param_by_name(f->effect, "static_mask_threshold");
+		f->param_static_mask_invert = gs_effect_get_param_by_name(f->effect, "static_mask_invert");
 	} else {
 		blog(LOG_ERROR, LOG_PREFIX "cannot load %s: %s", effect_path.c_str(), errors ? errors : "unknown");
 	}
@@ -909,6 +1265,11 @@ void filter_destroy(void *data)
 	Filter *f = static_cast<Filter *>(data);
 	unregister_panic_hotkey(f);
 
+	if (!f->last_published_name.empty()) {
+		SafetyMonitorHub::instance().remove(f->last_published_name);
+		f->last_published_name.clear();
+	}
+
 	const uint64_t count = f->worker->detect_count();
 	if (count > 0)
 		blog(LOG_INFO, LOG_PREFIX "%llu detections, average %.2f ms", static_cast<unsigned long long>(count),
@@ -917,20 +1278,26 @@ void filter_destroy(void *data)
 
 	obs_enter_graphics();
 	release_stages(f);
+	if (f->lookahead_pool)
+		f->lookahead_pool->release_all();
 	gs_texrender_destroy(f->input_render);
 	gs_texrender_destroy(f->detect_render);
 	gs_texrender_destroy(f->mask_render);
+	gs_texrender_destroy(f->mask_union_render);
 	gs_texrender_destroy(f->privacy_render);
 	gs_texrender_destroy(f->blur_horizontal);
 	gs_texrender_destroy(f->sticker_render);
 	gs_texrender_destroy(f->output_render);
+	gs_texrender_destroy(f->clean_plate_render);
 	for (gs_texrender_t *render : f->blur_levels)
 		gs_texrender_destroy(render);
 	gs_effect_destroy(f->effect);
 	gs_image_file_free(&f->icon);
 	gs_image_file_free(&f->background);
+	gs_image_file_free(&f->static_mask_image);
 	obs_leave_graphics();
 
+	// Must run outside obs_enter_graphics() to avoid OBS source/graphics lock inversion.
 	release_sticker_source(f);
 	delete f;
 }
@@ -964,7 +1331,9 @@ void filter_render(void *data, gs_effect_t *)
 
 	const bool settings_changed = sync_settings(f);
 	ensure_images_loaded(f, /*in_graphics=*/true);
-	if (settings_changed || f->panic_dirty.exchange(false, std::memory_order_acq_rel))
+	if (settings_changed || f->panic_dirty.exchange(false, std::memory_order_acq_rel) ||
+	    f->capture_clean_plate_pending.load(std::memory_order_acquire) ||
+	    f->clear_clean_plate_pending.load(std::memory_order_acquire))
 		f->processed_frame = false;
 
 	const bool panic_active = f->panic_latched.load(std::memory_order_acquire);
@@ -978,13 +1347,22 @@ void filter_render(void *data, gs_effect_t *)
 	obs_source_t *target = obs_filter_get_target(f->source);
 	const uint32_t width = target ? obs_source_get_base_width(target) : 0;
 	const uint32_t height = target ? obs_source_get_base_height(target) : 0;
+	const uint64_t now_ns = os_gettime_ns();
+
+	const bool has_static_tex = f->active_settings.static_zones.has_active_mask_image() &&
+				    f->static_mask_image.texture != nullptr && f->static_mask_image.cx > 0 &&
+				    f->static_mask_image.cy > 0;
+	const bool has_static_zones = f->active_settings.static_zones.has_active_zones() || has_static_tex;
 
 	if (!target || width == 0 || height == 0) {
 		if (f->last_width != 0 || f->last_height != 0 || f->last_target != nullptr) {
 			reset_detection_pipeline(f);
+			invalidate_clean_plate(f);
 			f->last_width = 0;
 			f->last_height = 0;
 			f->last_target = nullptr;
+			f->live_width.store(0, std::memory_order_relaxed);
+			f->live_height.store(0, std::memory_order_relaxed);
 		}
 		f->processed_frame = false;
 		if (!panic_active && !f->active_settings.fail_closed)
@@ -993,11 +1371,21 @@ void filter_render(void *data, gs_effect_t *)
 	}
 
 	if (width != f->last_width || height != f->last_height || target != f->last_target) {
-		if (f->last_width != 0 || f->last_height != 0 || f->last_target != nullptr)
+		const bool had_previous = (f->last_width != 0 || f->last_height != 0 || f->last_target != nullptr);
+		const bool res_changed = (width != f->last_width || height != f->last_height);
+		if (had_previous) {
 			reset_detection_pipeline(f);
+			if (res_changed) {
+				invalidate_clean_plate(f);
+				if (f->tripwire.config().enabled)
+					f->tripwire.force_latch();
+			}
+		}
 		f->last_width = width;
 		f->last_height = height;
 		f->last_target = target;
+		f->live_width.store(width, std::memory_order_relaxed);
+		f->live_height.store(height, std::memory_order_relaxed);
 		f->processed_frame = false;
 	}
 
@@ -1016,18 +1404,46 @@ void filter_render(void *data, gs_effect_t *)
 
 	// Panic blackout takes immediate precedence even if effect/input are unavailable.
 	if (panic_active) {
+		if (!f->was_panic && f->lookahead_pool)
+			f->lookahead_pool->ring().clear();
 		f->was_panic = true;
+		publish_safety_snapshot(f, width, height, now_ns, /*panic=*/true, /*cover_all=*/true,
+					/*detection_stale=*/false, /*ring_fail_closed=*/false, has_static_zones,
+					/*mask_active=*/true, {});
 		draw_panic_cached(f, width, height);
 		return;
 	}
 
 	if (!f->effect) {
+		publish_safety_snapshot(f, width, height, now_ns, /*panic=*/false, f->active_settings.fail_closed,
+					/*detection_stale=*/true, /*ring_fail_closed=*/false, has_static_zones,
+					f->active_settings.fail_closed, {});
 		if (f->active_settings.fail_closed)
 			draw_blackout_cached(f, width, height, kOpaqueBlackRgba);
 		else
 			obs_source_skip_video_filter(f->source);
 		return;
 	}
+
+	// Configure GPU lookahead ring buffer for current delay / FPS / resolution.
+	LookaheadConfig ring_cfg;
+	ring_cfg.target_delay_ms = f->active_settings.lookahead_delay_ms;
+	ring_cfg.fps = current_video_fps();
+	ring_cfg.frame_width = width;
+	ring_cfg.frame_height = height;
+	ring_cfg.bytes_per_pixel = 4;
+	ring_cfg.max_vram_bytes = LookaheadConfig::kDefaultMaxVramBytes;
+	ring_cfg.lookahead_union = f->active_settings.lookahead_union;
+	ring_cfg.fail_closed_on_missing = true;
+	f->lookahead_pool->configure(ring_cfg);
+	const bool bypass = f->lookahead_pool->ring().is_bypassed();
+	if (f->was_lookahead_active != !bypass) {
+		f->was_lookahead_active = !bypass;
+		f->release_tracker.reset();
+		f->last_release_dec = {};
+	}
+	f->effective_delay_ms.store(f->lookahead_pool->ring().effective_delay_ms(), std::memory_order_relaxed);
+	f->vram_clamped.store(f->lookahead_pool->ring().vram_clamped(), std::memory_order_relaxed);
 
 	// Intermediate passes replace their target's contents, alpha included.
 	gs_blend_state_push();
@@ -1037,6 +1453,9 @@ void filter_render(void *data, gs_effect_t *)
 	if (!input) {
 		gs_blend_state_pop();
 		reset_detection_pipeline(f);
+		publish_safety_snapshot(f, width, height, now_ns, /*panic=*/false, f->active_settings.fail_closed,
+					/*detection_stale=*/true, /*ring_fail_closed=*/false, has_static_zones,
+					f->active_settings.fail_closed, {});
 		if (f->active_settings.fail_closed)
 			draw_blackout_cached(f, width, height, kOpaqueBlackRgba);
 		else
@@ -1044,71 +1463,202 @@ void filter_render(void *data, gs_effect_t *)
 		return;
 	}
 
-	const uint64_t now_ns = os_gettime_ns();
-	submit_ready_stages(f);
-	stage_detection_frame(f, input, width, height, now_ns);
-
-	DetectionBatch batch;
-	if (f->worker->take_result(batch) && batch.generation == f->expected_generation) {
-		f->tracker.update(batch);
-		if (f->transition_latched) {
-			f->fresh_detections++;
-			if (f->fresh_detections >= kPostTransitionRequiredDetections)
-				f->transition_latched = false;
+	// Handle Clean-Plate capture / clear requests on the graphics thread.
+	if (f->clear_clean_plate_pending.exchange(false, std::memory_order_acq_rel))
+		invalidate_clean_plate(f);
+	if (f->capture_clean_plate_pending.exchange(false, std::memory_order_acq_rel)) {
+		if (downscale(f->clean_plate_render, input, width, height)) {
+			f->clean_plate_valid = true;
+			f->clean_plate_width = width;
+			f->clean_plate_height = height;
+			f->clean_plate_info_valid.store(true, std::memory_order_release);
+			f->clean_plate_info_width.store(width, std::memory_order_relaxed);
+			f->clean_plate_info_height.store(height, std::memory_order_relaxed);
+			blog(LOG_INFO, LOG_PREFIX "captured clean plate (%ux%u)", width, height);
+		} else {
+			invalidate_clean_plate(f);
 		}
 	}
-	const std::vector<TrackedFace> &faces = f->tracker.predict(now_ns);
+
+	// Advance staging + lookahead ring at most once per video tick even if a
+	// mid-tick settings edit invalidated the Studio Mode output cache.
+	const bool new_tick = (f->last_ring_frame != f->frame);
+	if (new_tick) {
+		const uint64_t readback_delay =
+			(!bypass && f->lookahead_pool->ring().effective_delay_frames() <= 3) ? 1ULL
+											     : kReadbackDelayFrames;
+		submit_ready_stages(f, readback_delay);
+
+		uint64_t stage_frame_id = 0;
+		bool ring_copy_failed = false;
+		if (!bypass) {
+			const LookaheadPushResult pushed = f->lookahead_pool->ring().push_frame(now_ns);
+			stage_frame_id = pushed.frame_id;
+			gs_texrender_t *slot_rt = f->lookahead_pool->slot(pushed.gpu_slot);
+			if (!slot_rt || !copy_texture_to(slot_rt, input, width, height))
+				ring_copy_failed = true;
+		}
+		stage_detection_frame(f, input, width, height, now_ns, stage_frame_id,
+				      /*bypass_interval=*/!bypass || f->tripwire.is_latched());
+
+		DetectionBatch batch;
+		while (f->worker->take_result(batch)) {
+			if (batch.generation != f->expected_generation)
+				continue;
+			f->last_inference_ms = batch.inference_ms;
+			if (!batch.faces.empty()) {
+				float min_s = 1.0f;
+				for (const FaceDetection &d : batch.faces)
+					min_s = std::min(min_s, d.score);
+				f->last_min_face_score = min_s;
+			} else {
+				f->last_min_face_score = 1.0f;
+			}
+			f->tracker.update(batch);
+			if (!bypass && batch.frame_id != 0)
+				f->lookahead_pool->ring().submit_detection(batch.frame_id, std::move(batch.faces));
+			if (f->transition_latched) {
+				f->fresh_detections++;
+				if (f->fresh_detections >= kPostTransitionRequiredDetections)
+					f->transition_latched = false;
+			}
+		}
+
+		if (!bypass) {
+			f->last_release_dec = f->lookahead_pool->ring().pop_release();
+			if (ring_copy_failed)
+				f->last_release_dec.fail_closed = true;
+			if (f->last_release_dec.ready && !f->last_release_dec.fail_closed) {
+				DetectionBatch rel_batch;
+				rel_batch.capture_ns = f->last_release_dec.capture_ns;
+				rel_batch.generation = f->expected_generation;
+				rel_batch.frame_id = f->last_release_dec.frame_id;
+				const size_t exact_n = std::min<size_t>(f->last_release_dec.exact_face_count,
+									f->last_release_dec.faces.size());
+				rel_batch.faces.assign(
+					f->last_release_dec.faces.begin(),
+					f->last_release_dec.faces.begin() + static_cast<ptrdiff_t>(exact_n));
+				f->release_tracker.update(rel_batch);
+			}
+		} else {
+			f->last_release_dec = {};
+		}
+		f->last_ring_frame = f->frame;
+	}
+
+	gs_texture_t *render_input = input;
+	bool ring_fail_closed = false;
+	std::vector<TrackedFace> sticker_faces;
+	std::vector<TrackedFace> mask_faces;
+
+	if (bypass) {
+		sticker_faces = f->tracker.predict(now_ns);
+		mask_faces = sticker_faces;
+	} else {
+		const LookaheadReleaseDecision &dec = f->last_release_dec;
+		if (!dec.ready) {
+			ring_fail_closed = true;
+		} else {
+			gs_texrender_t *rel_rt = f->lookahead_pool->slot(dec.gpu_slot);
+			gs_texture_t *rel_tex = rel_rt ? gs_texrender_get_texture(rel_rt) : nullptr;
+			if (!rel_tex) {
+				ring_fail_closed = true;
+			} else {
+				render_input = rel_tex;
+				ring_fail_closed = dec.fail_closed;
+			}
+			sticker_faces = f->release_tracker.predict(dec.capture_ns);
+			mask_faces = sticker_faces;
+			// Append future [t+1..t+L] lookahead-union detections into mask_faces so fast
+			// emerging motion is pre-masked without duplicating stickers.
+			const size_t exact_n = std::min<size_t>(dec.exact_face_count, dec.faces.size());
+			for (size_t i = exact_n; i < dec.faces.size(); ++i) {
+				const FaceDetection &d = dec.faces[i];
+				mask_faces.push_back({d.cx, d.cy, d.width, d.height, d.angle, d.profile_risk});
+			}
+		}
+	}
 
 	const uint64_t last_capture_ns = f->tracker.last_capture_ns();
 	const bool detection_stale = last_capture_ns == 0 || now_ns - last_capture_ns > kStaleDetectionNs;
-	// The tracker keeps lost faces for the hold time, so `faces` empties only after it.
-	const bool cover_all = (f->active_settings.fail_closed && (detection_stale || f->transition_latched)) ||
-			       (f->active_settings.cover_no_face && faces.empty());
+	const bool motion_tripped = f->tripwire.is_latched();
+	// The tracker keeps lost faces for the hold time, so `mask_faces` empties only after it.
+	const bool cover_all = ring_fail_closed || motion_tripped ||
+			       (f->active_settings.fail_closed && (detection_stale || f->transition_latched)) ||
+			       (f->active_settings.cover_no_face && mask_faces.empty());
 	gs_blend_state_pop();
 
 	// Resolve sticker texture before deciding use_mask so a missing/0x0/recursive
 	// sticker falls back to a protective blur mask instead of raw passthrough.
 	Sticker sticker;
-	if (!cover_all && !faces.empty() && is_sticker(f->active_settings.mask_type)) {
+	if (!cover_all && !sticker_faces.empty() && is_sticker(f->active_settings.mask_type)) {
 		if (f->active_settings.mask_type == MaskType::Icon)
 			sticker = {f->icon.texture, f->icon.cx, f->icon.cy, false};
 		else if (f->active_settings.mask_type == MaskType::Source)
 			sticker = render_source_sticker(f);
 	}
 	const bool has_valid_sticker = sticker.texture && sticker.width > 0 && sticker.height > 0;
-	const bool sticker_needs_mask = is_sticker(f->active_settings.mask_type) && !faces.empty() &&
+	const bool sticker_needs_mask = is_sticker(f->active_settings.mask_type) && !mask_faces.empty() &&
 					(!has_valid_sticker || f->active_settings.backing_mask);
 
-	const bool use_mask = cover_all || f->active_settings.invert ||
-			      (!is_sticker(f->active_settings.mask_type) && !faces.empty()) || sticker_needs_mask;
+	const bool use_mask = cover_all || f->active_settings.invert || has_static_zones ||
+			      (!is_sticker(f->active_settings.mask_type) && !mask_faces.empty()) || sticker_needs_mask;
+
+	gs_texture_t *clean_plate_tex =
+		(f->clean_plate_valid && f->clean_plate_width == width && f->clean_plate_height == height &&
+		 f->clean_plate_render)
+			? gs_texrender_get_texture(f->clean_plate_render)
+			: nullptr;
+	const bool use_solid_core_shader =
+		(f->active_settings.mask_type == MaskType::SolidCore) && f->param_solid_core_color &&
+		f->param_core_threshold;
+	const bool use_clean_plate_shader =
+		(f->active_settings.mask_type == MaskType::CleanPlate) && (clean_plate_tex != nullptr) &&
+		f->param_clean_plate && f->param_core_threshold && f->param_clean_plate_opacity;
+	const bool needs_privacy_tex = !use_solid_core_shader && !use_clean_plate_shader;
 
 	gs_texture_t *privacy = nullptr;
 	gs_texture_t *mask = nullptr;
 	if (use_mask) {
 		gs_blend_state_push();
 		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-		privacy = render_privacy(f, input, width, height);
-		mask = render_mask(f, faces, cover_all, width, height);
+		float max_face_px = max_face_size_pixels(mask_faces, width, height);
+		if (cover_all && f->active_settings.adaptive_floor)
+			max_face_px = std::max(max_face_px, static_cast<float>(std::min(width, height)) * 0.45f);
+		if (needs_privacy_tex)
+			privacy = render_privacy(f, render_input, width, height, max_face_px);
+		mask = render_mask(f, mask_faces, cover_all, has_static_zones, has_static_tex, width, height);
 		gs_blend_state_pop();
 	}
 
-	if (use_mask && (!privacy || !mask) && f->active_settings.fail_closed) {
+	const bool mask_pipeline_ok = mask && (!needs_privacy_tex || privacy);
+	if (use_mask && !mask_pipeline_ok && f->active_settings.fail_closed) {
+		publish_safety_snapshot(f, width, height, now_ns, /*panic=*/false, /*cover_all=*/true,
+					detection_stale, /*ring_fail_closed=*/true, has_static_zones,
+					/*mask_active=*/true, sticker_faces);
 		draw_blackout_cached(f, width, height, kOpaqueBlackRgba);
 		return;
 	}
 
+	const bool composite_ready = use_mask && mask_pipeline_ok;
+	const bool effective_invert = f->active_settings.invert && !cover_all;
+
 	gs_texture_t *final_tex = render_to(f->output_render, width, height, [&] {
 		gs_blend_state_push();
 		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-		if (privacy && mask)
-			draw_output(f, input, privacy, mask, f->active_settings.invert && !cover_all, width, height);
+		if (composite_ready)
+			draw_output(f, render_input, privacy, clean_plate_tex, mask, use_solid_core_shader,
+				    use_clean_plate_shader, effective_invert, width, height);
 		else
-			draw_texture_srgb(input, width, height);
+			draw_texture_srgb(render_input, width, height);
 		gs_blend_state_pop();
 
 		if (has_valid_sticker)
-			draw_stickers(f, sticker, faces, width, height);
+			draw_stickers(f, sticker, sticker_faces, width, height);
 	});
+
+	publish_safety_snapshot(f, width, height, now_ns, /*panic=*/false, cover_all, detection_stale,
+				ring_fail_closed, has_static_zones, use_mask || !sticker_faces.empty(), sticker_faces);
 
 	if (final_tex) {
 		f->output_width = width;
@@ -1118,21 +1668,31 @@ void filter_render(void *data, gs_effect_t *)
 	} else if (f->active_settings.fail_closed && use_mask) {
 		draw_solid_fallback(width, height, kOpaqueBlackRgba);
 	} else {
-		if (privacy && mask)
-			draw_output(f, input, privacy, mask, f->active_settings.invert && !cover_all, width, height);
+		if (composite_ready)
+			draw_output(f, render_input, privacy, clean_plate_tex, mask, use_solid_core_shader,
+				    use_clean_plate_shader, effective_invert, width, height);
 		else
-			draw_texture_srgb(input, width, height);
+			draw_texture_srgb(render_input, width, height);
 		if (has_valid_sticker)
-			draw_stickers(f, sticker, faces, width, height);
+			draw_stickers(f, sticker, sticker_faces, width, height);
 	}
 }
 
 bool mask_type_modified(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
 {
 	const MaskType type = static_cast<MaskType>(obs_data_get_int(settings, "mask_type"));
-	obs_property_set_visible(obs_properties_get(props, "strength"),
-				 type == MaskType::Blur || type == MaskType::Pixelate);
-	obs_property_set_visible(obs_properties_get(props, "solid_color"), type == MaskType::Solid);
+	const bool is_blur_or_px = (type == MaskType::Blur || type == MaskType::Pixelate);
+	const bool has_solid_color = (type == MaskType::Solid || type == MaskType::SolidCore);
+	const bool has_core_thresh = (type == MaskType::SolidCore || type == MaskType::CleanPlate);
+	const bool is_clean_plate = (type == MaskType::CleanPlate);
+
+	obs_property_set_visible(obs_properties_get(props, "strength"), is_blur_or_px);
+	obs_property_set_visible(obs_properties_get(props, "adaptive_floor"), is_blur_or_px);
+	obs_property_set_visible(obs_properties_get(props, "solid_color"), has_solid_color);
+	obs_property_set_visible(obs_properties_get(props, "core_threshold"), has_core_thresh);
+	obs_property_set_visible(obs_properties_get(props, "clean_plate_status"), is_clean_plate);
+	obs_property_set_visible(obs_properties_get(props, "capture_clean_plate"), is_clean_plate);
+	obs_property_set_visible(obs_properties_get(props, "clear_clean_plate"), is_clean_plate);
 	obs_property_set_visible(obs_properties_get(props, "icon_path"), type == MaskType::Icon);
 	obs_property_set_visible(obs_properties_get(props, "background_path"), type == MaskType::Background);
 	obs_property_set_visible(obs_properties_get(props, "sticker_source"), type == MaskType::Source);
@@ -1140,6 +1700,42 @@ bool mask_type_modified(obs_properties_t *props, obs_property_t *, obs_data_t *s
 	obs_property_set_visible(obs_properties_get(props, "sticker_offset_y"), is_sticker(type));
 	obs_property_set_visible(obs_properties_get(props, "sticker_rotate"), is_sticker(type));
 	obs_property_set_visible(obs_properties_get(props, "backing_mask"), is_sticker(type));
+	return true;
+}
+
+bool lookahead_delay_modified(void *priv, obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	Filter *f = static_cast<Filter *>(priv);
+	const uint32_t target_ms = static_cast<uint32_t>(std::clamp<long long>(
+		obs_data_get_int(settings, "lookahead_delay_ms"), 0, LookaheadConfig::kMaxDelayMs));
+	const uint32_t w = f ? f->live_width.load(std::memory_order_relaxed) : 0;
+	const uint32_t h = f ? f->live_height.load(std::memory_order_relaxed) : 0;
+	if (obs_property_t *info = obs_properties_get(props, "lookahead_delay_info")) {
+		const std::string text = format_delay_info(target_ms, w, h);
+		obs_property_set_description(info, text.c_str());
+	}
+	if (obs_property_t *u = obs_properties_get(props, "lookahead_union"))
+		obs_property_set_visible(u, target_ms > 0);
+	return true;
+}
+
+bool motion_tripwire_modified(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	const bool enabled = obs_data_get_bool(settings, "motion_tripwire");
+	obs_property_set_visible(obs_properties_get(props, "motion_tripwire_sensitivity"), enabled);
+	obs_property_set_visible(obs_properties_get(props, "motion_tripwire_recovery"), enabled);
+	return true;
+}
+
+bool static_zone_modified(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	for (size_t i = 0; i < kMaxStaticZones; ++i) {
+		const bool enabled = obs_data_get_bool(settings, zone_prop_key(i, "enabled").c_str());
+		obs_property_set_visible(obs_properties_get(props, zone_prop_key(i, "x").c_str()), enabled);
+		obs_property_set_visible(obs_properties_get(props, zone_prop_key(i, "y").c_str()), enabled);
+		obs_property_set_visible(obs_properties_get(props, zone_prop_key(i, "w").c_str()), enabled);
+		obs_property_set_visible(obs_properties_get(props, zone_prop_key(i, "h").c_str()), enabled);
+	}
 	return true;
 }
 
@@ -1153,6 +1749,28 @@ bool panic_toggle_clicked(obs_properties_t *props, obs_property_t *property, voi
 				     obs_module_text(active ? "PanicBlackout.Disable" : "PanicBlackout.Enable"));
 	if (obs_property_t *status = obs_properties_get(props, "panic_status"))
 		obs_property_set_visible(status, active);
+	return true;
+}
+
+bool capture_clean_plate_clicked(obs_properties_t *props, obs_property_t *, void *data)
+{
+	if (!data)
+		return false;
+	Filter *f = static_cast<Filter *>(data);
+	f->capture_clean_plate_pending.store(true, std::memory_order_release);
+	if (obs_property_t *status = obs_properties_get(props, "clean_plate_status"))
+		obs_property_set_description(status, obs_module_text("CleanPlate.StatusPending"));
+	return true;
+}
+
+bool clear_clean_plate_clicked(obs_properties_t *props, obs_property_t *, void *data)
+{
+	if (!data)
+		return false;
+	Filter *f = static_cast<Filter *>(data);
+	f->clear_clean_plate_pending.store(true, std::memory_order_release);
+	if (obs_property_t *status = obs_properties_get(props, "clean_plate_status"))
+		obs_property_set_description(status, obs_module_text("CleanPlate.StatusMissing"));
 	return true;
 }
 
@@ -1192,6 +1810,10 @@ obs_properties_t *filter_properties(void *data)
 	obs_property_list_add_int(type, obs_module_text("MaskType.Pixelate"),
 				  static_cast<long long>(MaskType::Pixelate));
 	obs_property_list_add_int(type, obs_module_text("MaskType.Solid"), static_cast<long long>(MaskType::Solid));
+	obs_property_list_add_int(type, obs_module_text("MaskType.SolidCoreFeathered"),
+				  static_cast<long long>(MaskType::SolidCore));
+	obs_property_list_add_int(type, obs_module_text("MaskType.CleanPlate"),
+				  static_cast<long long>(MaskType::CleanPlate));
 	obs_property_list_add_int(type, obs_module_text("MaskType.Icon"), static_cast<long long>(MaskType::Icon));
 	obs_property_list_add_int(type, obs_module_text("MaskType.Background"),
 				  static_cast<long long>(MaskType::Background));
@@ -1201,7 +1823,24 @@ obs_properties_t *filter_properties(void *data)
 	obs_property_int_set_suffix(obs_properties_add_int_slider(props, "strength", obs_module_text("Strength"), 20,
 								  200, 5),
 				    " %");
+	obs_property_set_long_description(
+		obs_properties_add_bool(props, "adaptive_floor", obs_module_text("AdaptivePrivacyFloor")),
+		obs_module_text("AdaptivePrivacyFloor.Help"));
 	obs_properties_add_color(props, "solid_color", obs_module_text("SolidColor"));
+	obs_property_int_set_suffix(obs_properties_add_int_slider(props, "core_threshold",
+								  obs_module_text("CoreThreshold"), 10, 95, 5),
+				    " %");
+
+	const std::string plate_status_text = format_clean_plate_status(f);
+	obs_property_t *plate_status =
+		obs_properties_add_text(props, "clean_plate_status", plate_status_text.c_str(), OBS_TEXT_INFO);
+	obs_property_text_set_info_type(plate_status, OBS_TEXT_INFO_NORMAL);
+	obs_property_t *capture_btn = obs_properties_add_button(
+		props, "capture_clean_plate", obs_module_text("CaptureCleanPlate"), capture_clean_plate_clicked);
+	obs_property_set_long_description(capture_btn, obs_module_text("CaptureCleanPlate.Help"));
+	obs_properties_add_button(props, "clear_clean_plate", obs_module_text("ClearCleanPlate"),
+				  clear_clean_plate_clicked);
+
 	obs_properties_add_path(props, "icon_path", obs_module_text("IconPath"), OBS_PATH_FILE,
 				obs_module_text("ImageFilter"), nullptr);
 	obs_properties_add_path(props, "background_path", obs_module_text("BackgroundPath"), OBS_PATH_FILE,
@@ -1232,6 +1871,7 @@ obs_properties_t *filter_properties(void *data)
 				    " %");
 	obs_properties_add_bool(props, "invert", obs_module_text("BlurBackground"));
 
+	// Group: Detection
 	obs_properties_t *detection = obs_properties_create();
 	obs_property_t *model = obs_properties_add_list(detection, "model", obs_module_text("Model"),
 							OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
@@ -1252,6 +1892,70 @@ obs_properties_t *filter_properties(void *data)
 		obs_module_text("CoverNoFace.Help"));
 	obs_properties_add_group(props, "detection", obs_module_text("Detection"), OBS_GROUP_NORMAL, detection);
 
+	// Group: Zero-Leak Lookahead & Motion Tripwire
+	obs_properties_t *privacy_sync = obs_properties_create();
+	obs_property_t *delay_prop = obs_properties_add_int_slider(
+		privacy_sync, "lookahead_delay_ms", obs_module_text("LookaheadDelay"), 0, LookaheadConfig::kMaxDelayMs,
+		5);
+	obs_property_int_set_suffix(delay_prop, " ms");
+	obs_property_set_long_description(delay_prop, obs_module_text("LookaheadDelay.Help"));
+	obs_property_set_modified_callback2(delay_prop, lookahead_delay_modified, f);
+
+	const uint32_t w = f ? f->live_width.load(std::memory_order_relaxed) : 0;
+	const uint32_t h = f ? f->live_height.load(std::memory_order_relaxed) : 0;
+	const std::string delay_info = format_delay_info(0, w, h);
+	obs_property_t *delay_info_prop =
+		obs_properties_add_text(privacy_sync, "lookahead_delay_info", delay_info.c_str(), OBS_TEXT_INFO);
+	obs_property_text_set_info_type(delay_info_prop, OBS_TEXT_INFO_NORMAL);
+
+	obs_property_set_long_description(
+		obs_properties_add_bool(privacy_sync, "lookahead_union", obs_module_text("LookaheadUnion")),
+		obs_module_text("LookaheadUnion.Help"));
+
+	obs_property_t *tw_prop =
+		obs_properties_add_bool(privacy_sync, "motion_tripwire", obs_module_text("MotionTripwire"));
+	obs_property_set_long_description(tw_prop, obs_module_text("MotionTripwire.Help"));
+	obs_property_set_modified_callback(tw_prop, motion_tripwire_modified);
+	obs_property_int_set_suffix(obs_properties_add_int_slider(privacy_sync, "motion_tripwire_sensitivity",
+								  obs_module_text("MotionTripwire.Sensitivity"), 0, 100,
+								  5),
+				    " %");
+	obs_properties_add_int_slider(privacy_sync, "motion_tripwire_recovery",
+				      obs_module_text("MotionTripwire.RecoveryFrames"), 1, 30, 1);
+	obs_properties_add_group(props, "privacy_sync", obs_module_text("ZeroLeakGroup"), OBS_GROUP_NORMAL,
+				 privacy_sync);
+
+	// Group: Static Exclusion Zones
+	obs_properties_t *zones_group = obs_properties_create();
+	obs_property_t *static_mask_prop =
+		obs_properties_add_path(zones_group, "static_mask_path", obs_module_text("StaticMaskImage"),
+					OBS_PATH_FILE, obs_module_text("ImageFilter"), nullptr);
+	obs_property_set_long_description(static_mask_prop, obs_module_text("StaticMaskImage.Help"));
+	obs_properties_add_bool(zones_group, "static_mask_use_alpha", obs_module_text("StaticMaskImage.UseAlpha"));
+	obs_properties_add_bool(zones_group, "static_mask_invert", obs_module_text("StaticMaskImage.Invert"));
+
+	static constexpr const char *kZoneEnableLocale[kMaxStaticZones] = {
+		"StaticZone1", "StaticZone2", "StaticZone3", "StaticZone4",
+	};
+	for (size_t i = 0; i < kMaxStaticZones; ++i) {
+		obs_property_t *z_en = obs_properties_add_bool(zones_group, zone_prop_key(i, "enabled").c_str(),
+							       obs_module_text(kZoneEnableLocale[i]));
+		obs_property_set_modified_callback(z_en, static_zone_modified);
+		obs_property_int_set_suffix(obs_properties_add_int_slider(zones_group, zone_prop_key(i, "x").c_str(),
+									  obs_module_text("StaticZone.X"), 0, 100, 1),
+					    " %");
+		obs_property_int_set_suffix(obs_properties_add_int_slider(zones_group, zone_prop_key(i, "y").c_str(),
+									  obs_module_text("StaticZone.Y"), 0, 100, 1),
+					    " %");
+		obs_property_int_set_suffix(obs_properties_add_int_slider(zones_group, zone_prop_key(i, "w").c_str(),
+									  obs_module_text("StaticZone.W"), 1, 100, 1),
+					    " %");
+		obs_property_int_set_suffix(obs_properties_add_int_slider(zones_group, zone_prop_key(i, "h").c_str(),
+									  obs_module_text("StaticZone.H"), 1, 100, 1),
+					    " %");
+	}
+	obs_properties_add_group(props, "static_zones", obs_module_text("StaticZones"), OBS_GROUP_NORMAL, zones_group);
+
 	return props;
 }
 
@@ -1259,7 +1963,9 @@ void filter_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_int(settings, "mask_type", static_cast<long long>(MaskType::Blur));
 	obs_data_set_default_int(settings, "strength", 100);
+	obs_data_set_default_bool(settings, "adaptive_floor", true);
 	obs_data_set_default_int(settings, "solid_color", kOpaqueBlackRgba);
+	obs_data_set_default_int(settings, "core_threshold", 45);
 	obs_data_set_default_int(settings, "mask_scale", 100);
 	obs_data_set_default_bool(settings, "invert", false);
 	obs_data_set_default_int(settings, "sticker_offset_x", 0);
@@ -1272,6 +1978,23 @@ void filter_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "hold_ms", 500);
 	obs_data_set_default_bool(settings, "fail_closed", true);
 	obs_data_set_default_bool(settings, "cover_no_face", false);
+
+	// P1 defaults.
+	obs_data_set_default_int(settings, "lookahead_delay_ms", 0);
+	obs_data_set_default_bool(settings, "lookahead_union", true);
+	obs_data_set_default_bool(settings, "motion_tripwire", false);
+	obs_data_set_default_int(settings, "motion_tripwire_sensitivity", 50);
+	obs_data_set_default_int(settings, "motion_tripwire_recovery", 4);
+	obs_data_set_default_string(settings, "static_mask_path", "");
+	obs_data_set_default_bool(settings, "static_mask_use_alpha", true);
+	obs_data_set_default_bool(settings, "static_mask_invert", false);
+	for (size_t i = 0; i < kMaxStaticZones; ++i) {
+		obs_data_set_default_bool(settings, zone_prop_key(i, "enabled").c_str(), false);
+		obs_data_set_default_int(settings, zone_prop_key(i, "x").c_str(), 0);
+		obs_data_set_default_int(settings, zone_prop_key(i, "y").c_str(), 0);
+		obs_data_set_default_int(settings, zone_prop_key(i, "w").c_str(), 20);
+		obs_data_set_default_int(settings, zone_prop_key(i, "h").c_str(), 20);
+	}
 }
 
 obs_source_info make_filter_info()

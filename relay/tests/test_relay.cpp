@@ -1,0 +1,756 @@
+/*
+ * Unit tests for deface-relay:
+ *   1. FrameMasker (Blur, Pixelate, Solid, SolidCore, ProfileRisk, StaticZones, CoverAll)
+ *   2. RelayPipeline (missing-model fail-closed, LookaheadRing warmup & release,
+ *                     extended 300ms delay, panic toggle, live config, motion tripwire)
+ *   3. HttpControlServer (live loopback TCP: GET /, GET /api/status, POST /api/panic,
+ *                         POST /api/config, 404, strict Bearer & ?token= 401/200 auth)
+ *   4. FfmpegRunner command-line builder & ffprobe output parser
+ */
+
+#include "ffmpeg-runner.hpp"
+#include "frame-masker.hpp"
+#include "http-control.hpp"
+#include "relay-pipeline.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
+using TestSocket = SOCKET;
+constexpr TestSocket kTestInvalidSocket = INVALID_SOCKET;
+inline void test_close_socket(TestSocket s)
+{
+	if (s != INVALID_SOCKET)
+		closesocket(s);
+}
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+using TestSocket = int;
+constexpr TestSocket kTestInvalidSocket = -1;
+inline void test_close_socket(TestSocket s)
+{
+	if (s >= 0)
+		::close(s);
+}
+#endif
+
+namespace {
+
+int g_failures = 0;
+
+void check_impl(bool cond, const char *expr, int line)
+{
+	if (!cond) {
+		std::fprintf(stderr, "FAIL [line %d]: %s\n", line, expr);
+		++g_failures;
+	}
+}
+
+#define CHECK(expr) check_impl((expr), #expr, __LINE__)
+
+std::vector<uint8_t> make_checkerboard(uint32_t w, uint32_t h, uint32_t cell = 2)
+{
+	std::vector<uint8_t> buf(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+	for (uint32_t y = 0; y < h; ++y) {
+		for (uint32_t x = 0; x < w; ++x) {
+			const bool white = (((x / cell) + (y / cell)) & 1u) != 0u;
+			const uint8_t v = white ? 240 : 20;
+			const size_t off = (static_cast<size_t>(y) * w + x) * 4u;
+			buf[off + 0] = v;
+			buf[off + 1] = white ? 220 : 40;
+			buf[off + 2] = white ? 200 : 60;
+			buf[off + 3] = 255;
+		}
+	}
+	return buf;
+}
+
+std::vector<uint8_t> make_solid_frame(uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b)
+{
+	std::vector<uint8_t> buf(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+	for (size_t i = 0; i < buf.size(); i += 4) {
+		buf[i + 0] = r;
+		buf[i + 1] = g;
+		buf[i + 2] = b;
+		buf[i + 3] = 255;
+	}
+	return buf;
+}
+
+double region_red_stddev(const std::vector<uint8_t> &rgba, uint32_t w, uint32_t x0, uint32_t y0, uint32_t x1,
+			 uint32_t y1)
+{
+	double sum = 0.0;
+	double sum_sq = 0.0;
+	size_t count = 0;
+	for (uint32_t y = y0; y < y1; ++y) {
+		for (uint32_t x = x0; x < x1; ++x) {
+			const double v = rgba[(static_cast<size_t>(y) * w + x) * 4u];
+			sum += v;
+			sum_sq += v * v;
+			++count;
+		}
+	}
+	if (count == 0)
+		return 0.0;
+	const double mean = sum / static_cast<double>(count);
+	const double var = std::max(0.0, sum_sq / static_cast<double>(count) - mean * mean);
+	return std::sqrt(var);
+}
+
+bool pixel_equals(const std::vector<uint8_t> &rgba, uint32_t w, uint32_t x, uint32_t y, uint8_t r, uint8_t g,
+		  uint8_t b)
+{
+	const size_t off = (static_cast<size_t>(y) * w + x) * 4u;
+	return rgba[off + 0] == r && rgba[off + 1] == g && rgba[off + 2] == b;
+}
+
+bool has_arg_pair(const std::vector<std::string> &args, const std::string &flag, const std::string &val)
+{
+	for (size_t i = 0; i + 1 < args.size(); ++i) {
+		if (args[i] == flag && args[i + 1] == val)
+			return true;
+	}
+	return false;
+}
+
+bool has_arg(const std::vector<std::string> &args, const std::string &token)
+{
+	return std::find(args.begin(), args.end(), token) != args.end();
+}
+
+struct HttpResponse {
+	int status = 0;
+	std::string raw;
+	std::string body;
+};
+
+HttpResponse send_http_request(uint16_t port, const std::string &request)
+{
+	HttpResponse resp{};
+	TestSocket s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	if (s == kTestInvalidSocket)
+		return resp;
+
+	sockaddr_in addr{};
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(port);
+	::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+	if (::connect(s, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+		test_close_socket(s);
+		return resp;
+	}
+
+	size_t sent = 0;
+	while (sent < request.size()) {
+		const auto rc = ::send(s, request.data() + sent, static_cast<int>(request.size() - sent), 0);
+		if (rc <= 0)
+			break;
+		sent += static_cast<size_t>(rc);
+	}
+
+	char buf[4096];
+	for (;;) {
+		const auto got = ::recv(s, buf, sizeof(buf), 0);
+		if (got <= 0)
+			break;
+		resp.raw.append(buf, static_cast<size_t>(got));
+	}
+	test_close_socket(s);
+
+	const size_t sp1 = resp.raw.find(' ');
+	if (sp1 != std::string::npos)
+		resp.status = std::atoi(resp.raw.c_str() + sp1 + 1);
+	const size_t hdr_end = resp.raw.find("\r\n\r\n");
+	if (hdr_end != std::string::npos)
+		resp.body = resp.raw.substr(hdr_end + 4);
+	return resp;
+}
+
+// =========================================================================
+// 1. FrameMasker Tests
+// =========================================================================
+void test_frame_masker()
+{
+	std::printf("[test] FrameMasker...\n");
+
+	// Style string parsing round-trip.
+	relay::MaskStyle parsed = relay::MaskStyle::Blur;
+	CHECK(relay::parse_mask_style("BLUR", parsed) && parsed == relay::MaskStyle::Blur);
+	CHECK(relay::parse_mask_style("pixelate", parsed) && parsed == relay::MaskStyle::Pixelate);
+	CHECK(relay::parse_mask_style("pixellate", parsed) && parsed == relay::MaskStyle::Pixelate);
+	CHECK(relay::parse_mask_style("solid", parsed) && parsed == relay::MaskStyle::Solid);
+	CHECK(relay::parse_mask_style("solid-core", parsed) && parsed == relay::MaskStyle::SolidCore);
+	CHECK(relay::parse_mask_style("solid_core", parsed) && parsed == relay::MaskStyle::SolidCore);
+	CHECK(!relay::parse_mask_style("unknown_style", parsed));
+	CHECK(std::strcmp(relay::mask_style_name(relay::MaskStyle::SolidCore), "solid_core") == 0);
+
+	constexpr uint32_t W = 320;
+	constexpr uint32_t H = 240;
+
+	TrackedFace center_face{};
+	center_face.cx = 0.5f;
+	center_face.cy = 0.5f;
+	center_face.width = 0.25f;
+	center_face.height = 0.30f;
+	center_face.profile_risk = 0.0f;
+
+	relay::FrameMasker masker;
+
+	// 1a. Blur: destroys high-frequency checkerboard inside face, preserves far corner.
+	{
+		auto frame = make_checkerboard(W, H, 2);
+		const auto orig = frame;
+		const double orig_std = region_red_stddev(frame, W, 140, 100, 180, 140);
+		CHECK(orig_std > 90.0);
+
+		relay::MaskConfig cfg{};
+		cfg.style = relay::MaskStyle::Blur;
+		cfg.strength = 1.0f;
+		cfg.adaptive_floor = true;
+
+		masker.apply(frame.data(), W, H, 0, {center_face}, cfg);
+		const double blurred_std = region_red_stddev(frame, W, 140, 100, 180, 140);
+		CHECK(blurred_std < 15.0);
+		// Far top-left corner untouched.
+		CHECK(std::memcmp(frame.data(), orig.data(), 40 * 4) == 0);
+	}
+
+	// 1b. Profile risk widening increases masked radius (matching mask-geometry.hpp).
+	{
+		auto frame_front = make_solid_frame(W, H, 200, 100, 50);
+		auto frame_profile = frame_front;
+		relay::MaskConfig cfg{};
+		cfg.style = relay::MaskStyle::Solid;
+		cfg.solid_color = {10, 20, 30, 255};
+
+		TrackedFace f_front = center_face;
+		f_front.profile_risk = 0.0f;
+		TrackedFace f_prof = center_face;
+		f_prof.profile_risk = 1.0f;
+
+		masker.apply(frame_front.data(), W, H, 0, {f_front}, cfg);
+		masker.apply(frame_profile.data(), W, H, 0, {f_prof}, cfg);
+
+		size_t front_masked = 0;
+		size_t prof_masked = 0;
+		for (uint32_t y = 0; y < H; ++y) {
+			for (uint32_t x = 0; x < W; ++x) {
+				if (pixel_equals(frame_front, W, x, y, 10, 20, 30))
+					++front_masked;
+				if (pixel_equals(frame_profile, W, x, y, 10, 20, 30))
+					++prof_masked;
+			}
+		}
+		CHECK(front_masked > 1000);
+		CHECK(prof_masked > static_cast<size_t>(static_cast<double>(front_masked) * 1.5));
+	}
+
+	// 1c. Pixelate: creates uniform mosaic blocks inside face circle.
+	{
+		auto frame = make_checkerboard(W, H, 2);
+		const auto orig = frame;
+		relay::MaskConfig cfg{};
+		cfg.style = relay::MaskStyle::Pixelate;
+		cfg.strength = 1.0f;
+		cfg.adaptive_floor = true;
+
+		masker.apply(frame.data(), W, H, 0, {center_face}, cfg);
+		// Inside center face, checkerboard variance collapses into smooth block average (~130).
+		const double center_std = region_red_stddev(frame, W, 150, 110, 170, 130);
+		CHECK(center_std < 12.0);
+		CHECK(std::memcmp(frame.data(), orig.data(), 32 * 4) == 0);
+	}
+
+	// 1d. Solid & SolidCore: opaque center + feathered edge.
+	{
+		auto frame = make_solid_frame(W, H, 200, 200, 200);
+		relay::MaskConfig cfg{};
+		cfg.style = relay::MaskStyle::SolidCore;
+		cfg.solid_color = {0, 0, 0, 255};
+		cfg.core_threshold = 0.45f;
+
+		masker.apply(frame.data(), W, H, 0, {center_face}, cfg);
+		// Center is 100% opaque solid color.
+		CHECK(pixel_equals(frame, W, 160, 120, 0, 0, 0));
+		// Corner is untouched.
+		CHECK(pixel_equals(frame, W, 5, 5, 200, 200, 200));
+
+		// Verify feathered transition exists between center and outer radius.
+		const FaceCircle c = face_circle(center_face, W, H, kFeatherSoft, cfg.mask_scale);
+		bool found_feathered = false;
+		for (int x = static_cast<int>(c.cx + c.inner_radius); x <= static_cast<int>(c.cx + c.outer_radius); ++x) {
+			if (x >= 0 && x < static_cast<int>(W)) {
+				const uint8_t r = frame[(static_cast<size_t>(120) * W + static_cast<size_t>(x)) * 4u];
+				if (r > 10 && r < 190) {
+					found_feathered = true;
+					break;
+				}
+			}
+		}
+		CHECK(found_feathered);
+	}
+
+	// 1e. StaticZonesConfig masking (even with zero faces!).
+	{
+		auto frame = make_solid_frame(W, H, 180, 180, 180);
+		StaticZonesConfig zones;
+		zones.set_zone(0, StaticZone{true, 0.0f, 0.0f, 0.25f, 0.25f}); // Top-left 80x60
+
+		relay::MaskConfig cfg{};
+		cfg.style = relay::MaskStyle::Solid;
+		cfg.solid_color = {12, 34, 56, 255};
+
+		masker.apply(frame.data(), W, H, 0, {}, cfg, &zones);
+		CHECK(pixel_equals(frame, W, 10, 10, 12, 34, 56));
+		CHECK(pixel_equals(frame, W, 79, 59, 12, 34, 56));
+		CHECK(pixel_equals(frame, W, 200, 150, 180, 180, 180));
+	}
+
+	// 1f. Full-frame cover_all: Solid AND FastBlur.
+	{
+		auto frame_solid = make_checkerboard(W, H, 2);
+		relay::MaskConfig cfg{};
+		cfg.cover_all_style = relay::CoverAllStyle::Solid;
+		cfg.panic_color = {0, 0, 0, 255};
+		masker.apply_cover_all(frame_solid.data(), W, H, 0, cfg);
+		CHECK(pixel_equals(frame_solid, W, 0, 0, 0, 0, 0));
+		CHECK(pixel_equals(frame_solid, W, W / 2, H / 2, 0, 0, 0));
+		CHECK(pixel_equals(frame_solid, W, W - 1, H - 1, 0, 0, 0));
+
+		auto frame_blur = make_checkerboard(W, H, 2);
+		cfg.cover_all_style = relay::CoverAllStyle::FastBlur;
+		masker.apply_cover_all(frame_blur.data(), W, H, 0, cfg);
+		const double std_after = region_red_stddev(frame_blur, W, 16, 16, W - 16, H - 16);
+		CHECK(std_after < 15.0);
+	}
+}
+
+// =========================================================================
+// 2. RelayPipeline Tests
+// =========================================================================
+void test_relay_pipeline()
+{
+	std::printf("[test] RelayPipeline...\n");
+
+	constexpr uint32_t W = 160;
+	constexpr uint32_t H = 120;
+	constexpr uint64_t kStepNs = 33333333ULL; // ~30 fps
+
+	// 2a. Missing model strictly fails closed (MODEL_ERR, zero pixel leak).
+	{
+		relay::PipelineConfig cfg{};
+		cfg.model_path = "nonexistent_missing_model_xyz.onnx";
+		cfg.nominal_fps = 30.0f;
+		cfg.target_delay_ms = 150;
+		cfg.initial_live.panic_color = {0, 0, 0, 255};
+
+		relay::RelayPipeline pipe(cfg);
+		const bool started_ok = pipe.start();
+		CHECK(!started_ok);
+
+		auto in = make_solid_frame(W, H, 220, 150, 80);
+		std::vector<uint8_t> out(in.size(), 255);
+		for (int i = 0; i < 8; ++i) {
+			CHECK(pipe.process_frame(in.data(), out.data(), W, H, static_cast<uint64_t>(i) * kStepNs));
+			CHECK(pixel_equals(out, W, W / 2, H / 2, 0, 0, 0));
+		}
+
+		const auto snap = pipe.snapshot_telemetry();
+		CHECK(snap.model_err);
+		CHECK(snap.fail_closed);
+		CHECK(snap.status_label == "MODEL_ERR");
+		pipe.stop();
+	}
+
+	// 2b. Synthetic async detector + LookaheadRing warmup, SAFE release, Panic, LiveConfig, MotionTripwire.
+	{
+		std::atomic<bool> emit_face{true};
+		auto mock_detector = [&](const uint8_t *, int, int, std::vector<FaceDetection> &faces,
+					 std::string &) -> bool {
+			if (emit_face.load(std::memory_order_relaxed)) {
+				FaceDetection d{};
+				d.cx = 0.5f;
+				d.cy = 0.5f;
+				d.width = 0.25f;
+				d.height = 0.30f;
+				d.score = 0.90f;
+				faces.push_back(d);
+			}
+			return true;
+		};
+
+		relay::PipelineConfig cfg{};
+		cfg.nominal_fps = 30.0f;
+		cfg.target_delay_ms = 150; // 5 delay frames @ 30 fps
+		cfg.lookahead_union = true;
+		cfg.allow_subframerate_bracketing = true;
+		cfg.initial_live.mask_type = relay::MaskStyle::Solid;
+		cfg.initial_live.solid_color = {11, 22, 33, 255};
+		cfg.initial_live.panic_color = {0, 0, 0, 255};
+		cfg.initial_live.motion_tripwire = false;
+
+		relay::RelayPipeline pipe(cfg, mock_detector, "MockGPU");
+		CHECK(pipe.start());
+
+		auto in = make_solid_frame(W, H, 200, 200, 200);
+		std::vector<uint8_t> out(in.size(), 0);
+
+		// Frames 0..4 are LookaheadRing warmup -> MUST be fail-closed (all black).
+		for (int i = 0; i < 5; ++i) {
+			CHECK(pipe.process_frame(in.data(), out.data(), W, H, static_cast<uint64_t>(i) * kStepNs));
+			CHECK(pipe.wait_for_idle(1000));
+			CHECK(pixel_equals(out, W, 5, 5, 0, 0, 0));
+			CHECK(pipe.snapshot_telemetry().fail_closed);
+		}
+
+		// Frame 5 releases delayed frame 0 with exact + union detections -> SAFE!
+		CHECK(pipe.process_frame(in.data(), out.data(), W, H, 5ULL * kStepNs));
+		CHECK(pipe.wait_for_idle(1000));
+
+		const auto safe_snap = pipe.snapshot_telemetry();
+		CHECK(safe_snap.status_label == "SAFE");
+		CHECK(!safe_snap.fail_closed);
+		CHECK(safe_snap.active_provider == "MockGPU");
+		CHECK(safe_snap.face_count >= 1);
+		CHECK(safe_snap.effective_delay_frames == 5);
+		// Face center masked with solid_color {11, 22, 33}, corner unmasked {200, 200, 200}.
+		CHECK(pixel_equals(out, W, W / 2, H / 2, 11, 22, 33));
+		CHECK(pixel_equals(out, W, 5, 5, 200, 200, 200));
+
+		// Panic toggle immediately covers full frame and updates status to PANIC.
+		pipe.set_panic(true);
+		CHECK(pipe.is_panic());
+		CHECK(pipe.process_frame(in.data(), out.data(), W, H, 6ULL * kStepNs));
+		CHECK(pipe.wait_for_idle(1000));
+		CHECK(pixel_equals(out, W, 5, 5, 0, 0, 0));
+		CHECK(pixel_equals(out, W, W / 2, H / 2, 0, 0, 0));
+		CHECK(pipe.snapshot_telemetry().status_label == "PANIC");
+
+		// Clearing panic restores SAFE.
+		pipe.set_panic(false);
+		CHECK(pipe.process_frame(in.data(), out.data(), W, H, 7ULL * kStepNs));
+		CHECK(pipe.wait_for_idle(1000));
+		CHECK(pipe.snapshot_telemetry().status_label == "SAFE");
+		CHECK(pixel_equals(out, W, 5, 5, 200, 200, 200));
+
+		// MotionTripwire: enable and trigger sudden full-frame luminance flash.
+		auto live = pipe.live_config();
+		live.motion_tripwire = true;
+		live.motion_threshold = 0.14f;
+		live.motion_recovery_frames = 2;
+		pipe.update_live_config(live);
+
+		auto flash = make_solid_frame(W, H, 10, 10, 10);
+		CHECK(pipe.process_frame(flash.data(), out.data(), W, H, 8ULL * kStepNs));
+		CHECK(pipe.wait_for_idle(1000));
+		CHECK(pipe.snapshot_telemetry().motion_trip);
+		CHECK(pipe.snapshot_telemetry().status_label == "MOTION_TRIP");
+		CHECK(pixel_equals(out, W, 5, 5, 0, 0, 0));
+
+		// Feed 2 quiet frames to recover from motion tripwire.
+		CHECK(pipe.process_frame(flash.data(), out.data(), W, H, 9ULL * kStepNs));
+		CHECK(pipe.wait_for_idle(1000));
+		CHECK(pipe.process_frame(flash.data(), out.data(), W, H, 10ULL * kStepNs));
+		CHECK(pipe.wait_for_idle(1000));
+		CHECK(!pipe.snapshot_telemetry().motion_trip);
+		CHECK(pipe.snapshot_telemetry().status_label == "SAFE");
+
+		pipe.stop();
+	}
+
+	// 2c. Extended Lookahead delay (> 150 ms: 300 ms @ 30 fps = 9 delay frames).
+	{
+		auto mock_detector = [](const uint8_t *, int, int, std::vector<FaceDetection> &, std::string &) -> bool {
+			return true;
+		};
+		relay::PipelineConfig cfg{};
+		cfg.nominal_fps = 30.0f;
+		cfg.target_delay_ms = 300;
+		relay::RelayPipeline pipe(cfg, mock_detector, "Mock");
+		CHECK(pipe.start());
+
+		auto in = make_solid_frame(W, H, 100, 100, 100);
+		std::vector<uint8_t> out(in.size(), 0);
+		CHECK(pipe.process_frame(in.data(), out.data(), W, H, 0));
+		CHECK(pipe.effective_delay_frames() == 9);
+		CHECK(std::fabs(pipe.effective_delay_ms() - 300.0f) < 1.0f);
+		pipe.stop();
+	}
+}
+
+// =========================================================================
+// 3. HttpControlServer Tests (Live Loopback TCP)
+// =========================================================================
+void test_http_control()
+{
+	std::printf("[test] HttpControlServer...\n");
+
+	auto mock_detector = [](const uint8_t *, int, int, std::vector<FaceDetection> &, std::string &) -> bool {
+		return true;
+	};
+
+	// 3a. Open server (no token) on ephemeral port.
+	{
+		relay::PipelineConfig pcfg{};
+		pcfg.nominal_fps = 30.0f;
+		pcfg.target_delay_ms = 150;
+		relay::RelayPipeline pipe(pcfg, mock_detector, "Mock");
+		CHECK(pipe.start());
+
+		relay::HttpControlConfig hcfg{};
+		hcfg.bind_address = "127.0.0.1";
+		hcfg.port = 0;
+		relay::HttpControlServer server(pipe, hcfg);
+		std::string err;
+		CHECK(server.start(err));
+		const uint16_t port = server.bound_port();
+		CHECK(port > 0);
+
+		// GET /
+		const auto r_index = send_http_request(port, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(r_index.status == 200);
+		CHECK(r_index.body.find("deface-relay") != std::string::npos);
+		CHECK(r_index.body.find("PANIC BLACKOUT") != std::string::npos);
+
+		// GET /api/status
+		const auto r_status = send_http_request(port, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(r_status.status == 200);
+		CHECK(r_status.body.find("\"provider\":\"Mock\"") != std::string::npos);
+		CHECK(r_status.body.find("\"panic\":false") != std::string::npos);
+
+		// POST /api/panic JSON enabled:true
+		const std::string p_body = "{\"enabled\":true}";
+		const auto r_p1 = send_http_request(
+			port, "POST /api/panic HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+			      "Content-Length: " +
+				      std::to_string(p_body.size()) + "\r\n\r\n" + p_body);
+		CHECK(r_p1.status == 200);
+		CHECK(r_p1.body.find("\"panic\":true") != std::string::npos);
+		CHECK(pipe.is_panic());
+
+		// POST /api/panic?enabled=0
+		const auto r_p2 = send_http_request(
+			port, "POST /api/panic?enabled=0 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+		CHECK(r_p2.status == 200);
+		CHECK(r_p2.body.find("\"panic\":false") != std::string::npos);
+		CHECK(!pipe.is_panic());
+
+		// POST /api/panic toggle (no body/query)
+		const auto r_p3 = send_http_request(
+			port, "POST /api/panic HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+		CHECK(r_p3.status == 200);
+		CHECK(pipe.is_panic());
+
+		// POST /api/config JSON hot-update
+		const std::string c_body =
+			"{\"confidence\":0.55,\"mask_type\":\"pixelate\",\"mask_scale\":1.35,"
+			"\"coast_ms\":2200,\"coast_damping\":0.40,\"motion_tripwire\":true}";
+		const auto r_cfg = send_http_request(
+			port, "POST /api/config HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+			      "Content-Length: " +
+				      std::to_string(c_body.size()) + "\r\n\r\n" + c_body);
+		CHECK(r_cfg.status == 200);
+		const auto live = pipe.live_config();
+		CHECK(std::fabs(live.confidence - 0.55f) < 0.01f);
+		CHECK(live.mask_type == relay::MaskStyle::Pixelate);
+		CHECK(std::fabs(live.mask_scale - 1.35f) < 0.01f);
+		CHECK(live.coast_ms == 2200);
+		CHECK(std::fabs(live.coast_damping - 0.40f) < 0.01f);
+		CHECK(live.motion_tripwire);
+
+		// POST /api/config via query params
+		const auto r_cfg_q = send_http_request(
+			port,
+			"POST /api/config?mask_type=solid_core&confidence=0.45 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+		CHECK(r_cfg_q.status == 200);
+		const auto live2 = pipe.live_config();
+		CHECK(live2.mask_type == relay::MaskStyle::SolidCore);
+		CHECK(std::fabs(live2.confidence - 0.45f) < 0.01f);
+
+		// 404 unknown route
+		const auto r_404 = send_http_request(port, "GET /does-not-exist HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(r_404.status == 404);
+
+		server.stop();
+		pipe.stop();
+	}
+
+	// 3b. Token-authenticated server (401 on missing/wrong token, 200 on Bearer or ?token=).
+	{
+		relay::PipelineConfig pcfg{};
+		relay::RelayPipeline pipe(pcfg, mock_detector, "Mock");
+		CHECK(pipe.start());
+
+		relay::HttpControlConfig hcfg{};
+		hcfg.bind_address = "127.0.0.1";
+		hcfg.port = 0;
+		hcfg.auth_token = "secret-irl-42";
+		relay::HttpControlServer server(pipe, hcfg);
+		std::string err;
+		CHECK(server.start(err));
+		const uint16_t port = server.bound_port();
+		CHECK(port > 0);
+
+		// Unauthorized without token
+		CHECK(send_http_request(port, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n").status == 401);
+		CHECK(send_http_request(port, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").status == 401);
+		CHECK(send_http_request(
+			      port,
+			      "POST /api/panic?enabled=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\nContent-Length: 0\r\n\r\n")
+			      .status == 401);
+		CHECK(!pipe.is_panic());
+
+		// Authorized via Authorization: Bearer
+		const auto ok_bearer = send_http_request(
+			port, "GET /api/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-irl-42\r\n\r\n");
+		CHECK(ok_bearer.status == 200);
+
+		// Authorized via ?token=
+		const auto ok_query = send_http_request(
+			port,
+			"POST /api/panic?token=secret-irl-42&enabled=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+		CHECK(ok_query.status == 200);
+		CHECK(pipe.is_panic());
+
+		server.stop();
+		pipe.stop();
+	}
+}
+
+// =========================================================================
+// 4. FFmpeg Command-Line Builder & ffprobe Parser Tests
+// =========================================================================
+void test_ffmpeg_builders()
+{
+	std::printf("[test] FfmpegRunner builders & ffprobe parser...\n");
+
+	// Output format detection
+	CHECK(relay::detect_output_format("rtsp://127.0.0.1:8554/irl-clean") == "rtsp");
+	CHECK(relay::detect_output_format("rtsps://host/stream") == "rtsp");
+	CHECK(relay::detect_output_format("srt://10.0.0.5:8890?streamid=publish:clean") == "mpegts");
+	CHECK(relay::detect_output_format("rtmp://live.twitch.tv/app/key") == "flv");
+	CHECK(relay::detect_output_format("output.mp4").empty());
+	CHECK(relay::detect_output_format("/tmp/out.mkv").empty());
+
+	// Linux RTX 2070 auto config: CUDA decode + NVENC encode + A/V-synced audio copy
+	{
+		relay::FfmpegConfig cfg{};
+		cfg.input_url = "rtsp://127.0.0.1:8554/irl-raw";
+		cfg.output_url = "rtsp://127.0.0.1:8554/irl-clean";
+		cfg.width = 1920;
+		cfg.height = 1080;
+		cfg.fps = 60.0;
+		cfg.hwaccel = "auto";
+		cfg.encoder = "auto";
+		cfg.bitrate = "8000k";
+		cfg.copy_audio = true;
+		cfg.lookahead_delay_ms = 150.0;
+		cfg.audio_offset_ms = 25.0;
+		cfg.is_linux_target = true;
+
+		const auto dec = relay::build_decoder_args(cfg);
+		CHECK(has_arg_pair(dec, "-rtsp_transport", "tcp"));
+		CHECK(has_arg_pair(dec, "-hwaccel", "cuda"));
+		CHECK(has_arg_pair(dec, "-i", cfg.input_url));
+		CHECK(has_arg_pair(dec, "-pix_fmt", "rgba"));
+		CHECK(has_arg_pair(dec, "-f", "rawvideo"));
+		CHECK(has_arg(dec, "pipe:1"));
+
+		const auto enc = relay::build_encoder_args(cfg);
+		CHECK(has_arg_pair(enc, "-f", "rawvideo"));
+		CHECK(has_arg_pair(enc, "-pix_fmt", "rgba"));
+		CHECK(has_arg_pair(enc, "-s", "1920x1080"));
+		CHECK(has_arg_pair(enc, "-r", "60"));
+		CHECK(has_arg_pair(enc, "-i", "pipe:0"));
+		CHECK(has_arg_pair(enc, "-itsoffset", "0.175"));
+		CHECK(has_arg_pair(enc, "-i", cfg.input_url));
+		CHECK(has_arg_pair(enc, "-map", "0:v:0"));
+		CHECK(has_arg_pair(enc, "-map", "1:a?"));
+		CHECK(has_arg_pair(enc, "-c:a", "copy"));
+		CHECK(has_arg_pair(enc, "-c:v", "h264_nvenc"));
+		CHECK(has_arg_pair(enc, "-preset", "p4"));
+		CHECK(has_arg_pair(enc, "-tune", "ull"));
+		CHECK(has_arg_pair(enc, "-zerolatency", "1"));
+		CHECK(has_arg_pair(enc, "-b:v", "8000k"));
+		CHECK(has_arg_pair(enc, "-g", "120"));
+		CHECK(has_arg_pair(enc, "-f", "rtsp"));
+		CHECK(enc.back() == cfg.output_url);
+	}
+
+	// libx264 + --no-audio + SRT output
+	{
+		relay::FfmpegConfig cfg{};
+		cfg.input_url = "input.mp4";
+		cfg.output_url = "srt://127.0.0.1:8890?streamid=publish:clean";
+		cfg.width = 1280;
+		cfg.height = 720;
+		cfg.fps = 30.0;
+		cfg.hwaccel = "none";
+		cfg.encoder = "libx264";
+		cfg.copy_audio = false;
+		cfg.is_linux_target = false;
+
+		const auto dec = relay::build_decoder_args(cfg);
+		CHECK(!has_arg(dec, "-hwaccel"));
+
+		const auto enc = relay::build_encoder_args(cfg);
+		CHECK(has_arg(enc, "-an"));
+		CHECK(!has_arg(enc, "-itsoffset"));
+		CHECK(!has_arg_pair(enc, "-c:a", "copy"));
+		CHECK(has_arg_pair(enc, "-c:v", "libx264"));
+		CHECK(has_arg_pair(enc, "-preset", "ultrafast"));
+		CHECK(has_arg_pair(enc, "-tune", "zerolatency"));
+		CHECK(has_arg_pair(enc, "-f", "mpegts"));
+		CHECK(has_arg_pair(enc, "-g", "60"));
+	}
+
+	// ffprobe flat output parser
+	{
+		const std::string sample =
+			"streams.stream.0.codec_type=\"video\"\n"
+			"streams.stream.0.width=1920\n"
+			"streams.stream.0.height=1080\n"
+			"streams.stream.0.r_frame_rate=\"60000/1001\"\n"
+			"streams.stream.0.avg_frame_rate=\"60000/1001\"\n"
+			"streams.stream.1.codec_type=\"audio\"\n";
+		relay::StreamProbeResult res{};
+		CHECK(relay::parse_ffprobe_output(sample, res));
+		CHECK(res.width == 1920);
+		CHECK(res.height == 1080);
+		CHECK(std::fabs(res.fps - 59.94005994) < 0.01);
+		CHECK(res.has_audio);
+	}
+}
+
+} // namespace
+
+int main()
+{
+	test_frame_masker();
+	test_relay_pipeline();
+	test_http_control();
+	test_ffmpeg_builders();
+
+	if (g_failures == 0) {
+		std::printf("ALL RELAY TESTS PASSED\n");
+		return 0;
+	}
+	std::fprintf(stderr, "RELAY TESTS FAILED: %d failure(s)\n", g_failures);
+	return 1;
+}

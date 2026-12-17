@@ -70,3 +70,37 @@ float compute_profile_risk(const std::array<FaceKeypoint, kBlazeFaceKeypointCoun
 
 	return std::clamp(std::max(eye_risk, ear_risk), 0.0f, 1.0f);
 }
+
+void union_r8_masks(TextMaskBuffer &dst, const TextMaskBuffer &src)
+{
+	if (!src.valid())
+		return;
+	if (!dst.valid()) {
+		dst.width = src.width;
+		dst.height = src.height;
+		const size_t n = static_cast<size_t>(src.width) * static_cast<size_t>(src.height);
+		dst.data.assign(src.data.begin(), src.data.begin() + static_cast<ptrdiff_t>(n));
+		return;
+	}
+
+	const size_t dst_n = static_cast<size_t>(dst.width) * static_cast<size_t>(dst.height);
+	if (dst.width == src.width && dst.height == src.height) {
+		for (size_t i = 0; i < dst_n; ++i) {
+			if (src.data[i] > dst.data[i])
+				dst.data[i] = src.data[i];
+		}
+		return;
+	}
+
+	// Resample `src` onto `dst` using nearest-neighbor max projection.
+	for (int y = 0; y < dst.height; ++y) {
+		const int sy = std::clamp((y * src.height) / dst.height, 0, src.height - 1);
+		const uint8_t *src_row = src.data.data() + static_cast<size_t>(sy) * static_cast<size_t>(src.width);
+		uint8_t *dst_row = dst.data.data() + static_cast<size_t>(y) * static_cast<size_t>(dst.width);
+		for (int x = 0; x < dst.width; ++x) {
+			const int sx = std::clamp((x * src.width) / dst.width, 0, src.width - 1);
+			if (src_row[sx] > dst_row[x])
+				dst_row[x] = src_row[sx];
+		}
+	}
+}

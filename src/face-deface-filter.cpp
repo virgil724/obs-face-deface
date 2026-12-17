@@ -16,6 +16,7 @@
 #include "motion-tripwire.hpp"
 #include "safety-monitor.hpp"
 #include "static-zones.hpp"
+#include "text-detector.hpp"
 
 #include <obs-module.h>
 #include <graphics/image-file.h>
@@ -173,6 +174,13 @@ struct FilterSettings {
 	bool scrfd_use_directml = true;
 	bool crowd_tracker_mode = false;
 
+	// Optional ONNX DBNet text blur (opt-in, disabled by default).
+	bool blur_text = false;
+	float text_threshold = 0.30f;
+	float text_mask_padding = 0.25f;
+	int text_stride = 2;
+	bool text_use_directml = true;
+
 	MaskType mask_type = MaskType::Blur;
 	float strength = 1.0f;
 	bool adaptive_floor = true;
@@ -243,6 +251,8 @@ struct Filter {
 	gs_eparam_t *param_static_mask_threshold = nullptr;
 	gs_eparam_t *param_static_mask_invert = nullptr;
 	gs_eparam_t *param_invert_dynamic = nullptr;
+	gs_eparam_t *param_text_mask_tex = nullptr;
+	gs_eparam_t *param_has_text_mask_tex = nullptr;
 
 	// P2 effect uniforms.
 	gs_eparam_t *param_raster_mask_tex = nullptr;
@@ -276,6 +286,12 @@ struct Filter {
 	std::deque<FrameRasterMask> lookahead_raster_masks;
 	uint64_t raster_mask_seq_counter = 0;
 	uint64_t uploaded_raster_mask_seq = 0;
+
+	// Dynamic R8 GPU texture & temporal hold for optional DBNet text blur (graphics thread only).
+	gs_texture_t *text_mask_tex = nullptr;
+	uint32_t text_mask_tex_w = 0;
+	uint32_t text_mask_tex_h = 0;
+	TextMaskTemporalHold text_hold;
 
 	// Per-tick output cache for Studio Mode (Preview + Program) so a single tick
 	// never double-renders, double-stages, or double-advances the lookahead ring.
@@ -702,9 +718,32 @@ gs_texture_t *upload_raster_mask(Filter *f, const FrameRasterMask &rm)
 	return f->raster_mask_tex;
 }
 
+gs_texture_t *upload_text_mask(Filter *f, const TextMaskBuffer &tm)
+{
+	if (!tm.valid())
+		return nullptr;
+	const uint32_t w = static_cast<uint32_t>(tm.width);
+	const uint32_t h = static_cast<uint32_t>(tm.height);
+	if (f->text_mask_tex && (f->text_mask_tex_w != w || f->text_mask_tex_h != h)) {
+		gs_texture_destroy(f->text_mask_tex);
+		f->text_mask_tex = nullptr;
+		f->text_mask_tex_w = 0;
+		f->text_mask_tex_h = 0;
+	}
+	if (!f->text_mask_tex) {
+		f->text_mask_tex = gs_texture_create(w, h, GS_R8, 1, nullptr, GS_DYNAMIC);
+		if (!f->text_mask_tex)
+			return nullptr;
+		f->text_mask_tex_w = w;
+		f->text_mask_tex_h = h;
+	}
+	gs_texture_set_image(f->text_mask_tex, tm.data.data(), w, false);
+	return f->text_mask_tex;
+}
+
 gs_texture_t *render_mask(Filter *f, const std::vector<TrackedFace> &faces, const FrameRasterMask *raster_mask,
-			  bool cover_all, bool invert_dynamic, bool has_static_zones, bool has_static_tex,
-			  uint32_t width, uint32_t height, bool &out_invert_applied)
+			  const TextMaskBuffer *text_mask, bool cover_all, bool invert_dynamic, bool has_static_zones,
+			  bool has_static_tex, uint32_t width, uint32_t height, bool &out_invert_applied)
 {
 	out_invert_applied = false;
 	const bool high_res_mask = (f->active_settings.mask_type == MaskType::Silhouette);
@@ -762,7 +801,12 @@ gs_texture_t *render_mask(Filter *f, const std::vector<TrackedFace> &faces, cons
 		});
 	}
 
-	if (!dynamic_mask || cover_all || !has_static_zones)
+	gs_texture_t *uploaded_text_tex = nullptr;
+	if (!cover_all && text_mask && text_mask->valid() && f->param_text_mask_tex && f->param_has_text_mask_tex)
+		uploaded_text_tex = upload_text_mask(f, *text_mask);
+	const bool has_text_mask = (uploaded_text_tex != nullptr);
+
+	if (!dynamic_mask || cover_all || (!has_static_zones && !has_text_mask))
 		return dynamic_mask;
 
 	out_invert_applied = true;
@@ -783,6 +827,10 @@ gs_texture_t *render_mask(Filter *f, const std::vector<TrackedFace> &faces, cons
 		gs_effect_set_float(f->param_static_mask_use_alpha, img_cfg.use_alpha_channel ? 1.0f : 0.0f);
 		gs_effect_set_float(f->param_static_mask_threshold, img_cfg.alpha_threshold);
 		gs_effect_set_float(f->param_static_mask_invert, img_cfg.invert ? 1.0f : 0.0f);
+		if (f->param_text_mask_tex)
+			gs_effect_set_texture(f->param_text_mask_tex, has_text_mask ? uploaded_text_tex : dynamic_mask);
+		if (f->param_has_text_mask_tex)
+			gs_effect_set_float(f->param_has_text_mask_tex, has_text_mask ? 1.0f : 0.0f);
 		draw_technique(f->effect, "StaticZonesUnion", dynamic_mask, width, height);
 	});
 }
@@ -1065,6 +1113,7 @@ void reset_detection_pipeline(Filter *f)
 	f->union_input_count = 0;
 	f->lookahead_raster_masks.clear();
 	f->uploaded_raster_mask_seq = 0;
+	f->text_hold.reset();
 	f->last_batch_model_ready = true;
 	f->pose_fallback_active = false;
 	f->last_logged_provider.clear();
@@ -1458,6 +1507,14 @@ void filter_update(void *data, obs_data_t *settings)
 	next.scrfd_use_directml = obs_data_get_bool(settings, "scrfd_use_directml");
 	next.crowd_tracker_mode = obs_data_get_bool(settings, "crowd_tracker_mode");
 
+	next.blur_text = obs_data_get_bool(settings, "blur_text");
+	next.text_threshold =
+		std::clamp(static_cast<float>(obs_data_get_int(settings, "text_threshold")) / 100.0f, 0.05f, 0.95f);
+	next.text_mask_padding =
+		std::clamp(static_cast<float>(obs_data_get_int(settings, "text_mask_padding")) / 100.0f, 0.0f, 1.0f);
+	next.text_stride = static_cast<int>(std::clamp<long long>(obs_data_get_int(settings, "text_stride"), 1, 8));
+	next.text_use_directml = obs_data_get_bool(settings, "text_use_directml");
+
 	next.mask_type = static_cast<MaskType>(obs_data_get_int(settings, "mask_type"));
 	next.strength = static_cast<float>(obs_data_get_int(settings, "strength")) / 100.0f;
 	next.adaptive_floor = obs_data_get_bool(settings, "adaptive_floor");
@@ -1561,6 +1618,13 @@ void filter_update(void *data, obs_data_t *settings)
 	worker_cfg.scrfd_model_path = module_file(use_scrfd_25g ? "models/scrfd_2.5g.onnx" : "models/scrfd_10g.onnx");
 	worker_cfg.scrfd_long_side = next.irl_detect_res;
 	worker_cfg.scrfd_use_directml = next.scrfd_use_directml;
+	worker_cfg.blur_text = next.blur_text;
+	worker_cfg.text_model_path = module_file("models/ch_PP-OCRv4_det_infer.onnx");
+	worker_cfg.text_threshold = next.text_threshold;
+	worker_cfg.text_mask_padding = next.text_mask_padding;
+	worker_cfg.text_stride = next.text_stride;
+	worker_cfg.text_long_side = 640;
+	worker_cfg.text_use_directml = next.text_use_directml;
 
 	if (f->worker->set_scenario_config(worker_cfg))
 		f->transition_reset_pending.store(true, std::memory_order_release);
@@ -1614,6 +1678,8 @@ void *filter_create(obs_data_t *settings, obs_source_t *source)
 		f->param_static_mask_threshold = gs_effect_get_param_by_name(f->effect, "static_mask_threshold");
 		f->param_static_mask_invert = gs_effect_get_param_by_name(f->effect, "static_mask_invert");
 		f->param_invert_dynamic = gs_effect_get_param_by_name(f->effect, "invert_dynamic");
+		f->param_text_mask_tex = gs_effect_get_param_by_name(f->effect, "text_mask_tex");
+		f->param_has_text_mask_tex = gs_effect_get_param_by_name(f->effect, "has_text_mask_tex");
 
 		f->param_raster_mask_tex = gs_effect_get_param_by_name(f->effect, "raster_mask_tex");
 		f->param_raster_mask_texel = gs_effect_get_param_by_name(f->effect, "raster_mask_texel");
@@ -1664,6 +1730,8 @@ void filter_destroy(void *data)
 	gs_texrender_destroy(f->clean_plate_render);
 	gs_texture_destroy(f->raster_mask_tex);
 	f->raster_mask_tex = nullptr;
+	gs_texture_destroy(f->text_mask_tex);
+	f->text_mask_tex = nullptr;
 	for (gs_texrender_t *render : f->blur_levels)
 		gs_texrender_destroy(render);
 	gs_effect_destroy(f->effect);
@@ -1995,9 +2063,14 @@ void filter_render(void *data, gs_effect_t *)
 				f->latest_raster_mask = std::move(rm);
 			}
 
+			if (f->active_settings.blur_text && batch.text_enabled)
+				f->text_hold.update(batch.capture_ns, batch.text_mask, batch.text_boxes);
+
 			f->tracker.update(batch);
 			if (!bypass && batch.frame_id != 0)
-				f->lookahead_pool->ring().submit_detection(batch.frame_id, std::move(batch.faces));
+				f->lookahead_pool->ring().submit_detection(batch.frame_id, std::move(batch.faces),
+									   std::move(batch.text_mask),
+									   std::move(batch.text_boxes));
 			if (f->transition_latched) {
 				f->fresh_detections++;
 				if (f->fresh_detections >= kPostTransitionRequiredDetections)
@@ -2196,11 +2269,30 @@ void filter_render(void *data, gs_effect_t *)
 	const bool sticker_needs_mask = is_sticker(f->active_settings.mask_type) && !mask_faces.empty() &&
 					(!has_valid_sticker || f->active_settings.backing_mask);
 
+	TextMaskBuffer active_text_mask;
+	if (f->active_settings.blur_text) {
+		std::vector<TextDetectionBox> held_boxes;
+		const uint64_t text_ts =
+			(!bypass && f->last_release_dec.ready) ? f->last_release_dec.capture_ns : now_ns;
+		f->text_hold.resolve(text_ts, f->active_settings.hold_ms, active_text_mask, held_boxes);
+		if (!bypass && f->last_release_dec.ready && !f->last_release_dec.fail_closed &&
+		    f->last_release_dec.text_mask.valid()) {
+			if (active_text_mask.valid())
+				union_r8_masks(active_text_mask, f->last_release_dec.text_mask);
+			else
+				active_text_mask = f->last_release_dec.text_mask;
+		}
+	} else {
+		f->text_hold.reset();
+	}
+	const bool has_active_text_mask = f->active_settings.blur_text && active_text_mask.valid();
+
 	const bool invert_dynamic =
 		f->active_settings.invert &&
 		!(f->active_settings.scenario_mode == ScenarioMode::HandcamGuard && f->active_settings.keep_hands_only);
-	const bool use_mask = cover_all || invert_dynamic || has_static_zones || expects_raster_mask ||
-			      (!is_sticker(f->active_settings.mask_type) && !mask_faces.empty()) || sticker_needs_mask;
+	const bool use_mask = cover_all || invert_dynamic || has_static_zones || has_active_text_mask ||
+			      expects_raster_mask || (!is_sticker(f->active_settings.mask_type) && !mask_faces.empty()) ||
+			      sticker_needs_mask;
 
 	gs_texture_t *clean_plate_tex =
 		(f->clean_plate_valid && f->clean_plate_width == width && f->clean_plate_height == height &&
@@ -2229,9 +2321,9 @@ void filter_render(void *data, gs_effect_t *)
 			max_face_px = std::max(max_face_px, static_cast<float>(std::min(width, height)) * 0.45f);
 		if (needs_privacy_tex)
 			privacy = render_privacy(f, render_input, width, height, max_face_px);
-		mask = render_mask(f, mask_faces, expects_raster_mask ? active_raster_mask : nullptr, cover_all,
-				   invert_dynamic, has_static_zones, has_static_tex, width, height,
-				   invert_applied_in_mask);
+		mask = render_mask(f, mask_faces, expects_raster_mask ? active_raster_mask : nullptr,
+				   has_active_text_mask ? &active_text_mask : nullptr, cover_all, invert_dynamic,
+				   has_static_zones, has_static_tex, width, height, invert_applied_in_mask);
 		gs_blend_state_pop();
 	}
 
@@ -2405,6 +2497,16 @@ bool motion_tripwire_modified(obs_properties_t *props, obs_property_t *, obs_dat
 	const bool enabled = obs_data_get_bool(settings, "motion_tripwire");
 	obs_property_set_visible(obs_properties_get(props, "motion_tripwire_sensitivity"), enabled);
 	obs_property_set_visible(obs_properties_get(props, "motion_tripwire_recovery"), enabled);
+	return true;
+}
+
+bool blur_text_modified(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	const bool enabled = obs_data_get_bool(settings, "blur_text");
+	obs_property_set_visible(obs_properties_get(props, "text_threshold"), enabled);
+	obs_property_set_visible(obs_properties_get(props, "text_mask_padding"), enabled);
+	obs_property_set_visible(obs_properties_get(props, "text_stride"), enabled);
+	obs_property_set_visible(obs_properties_get(props, "text_use_directml"), enabled);
 	return true;
 }
 
@@ -2793,6 +2895,26 @@ obs_properties_t *filter_properties(void *data)
 	}
 	obs_properties_add_group(props, "static_zones", obs_module_text("StaticZones"), OBS_GROUP_NORMAL, zones_group);
 
+	// Group: Optional ONNX DBNet Text Blur (disabled by default)
+	obs_properties_t *text_group = obs_properties_create();
+	obs_property_t *blur_text_prop =
+		obs_properties_add_bool(text_group, "blur_text", obs_module_text("TextBlur.Enable"));
+	obs_property_set_long_description(blur_text_prop, obs_module_text("TextBlur.Enable.Help"));
+	obs_property_set_modified_callback(blur_text_prop, blur_text_modified);
+	obs_property_t *text_thresh = obs_properties_add_int_slider(
+		text_group, "text_threshold", obs_module_text("TextBlur.Threshold"), 10, 90, 5);
+	obs_property_int_set_suffix(text_thresh, " %");
+	obs_property_set_long_description(text_thresh, obs_module_text("TextBlur.Threshold.Help"));
+	obs_property_t *text_pad = obs_properties_add_int_slider(
+		text_group, "text_mask_padding", obs_module_text("TextBlur.MaskPadding"), 0, 100, 5);
+	obs_property_int_set_suffix(text_pad, " %");
+	obs_property_set_long_description(text_pad, obs_module_text("TextBlur.MaskPadding.Help"));
+	obs_property_t *text_stride =
+		obs_properties_add_int_slider(text_group, "text_stride", obs_module_text("TextBlur.Stride"), 1, 8, 1);
+	obs_property_set_long_description(text_stride, obs_module_text("TextBlur.Stride.Help"));
+	obs_properties_add_bool(text_group, "text_use_directml", obs_module_text("TextBlur.UseDirectML"));
+	obs_properties_add_group(props, "text_blur", obs_module_text("TextBlur"), OBS_GROUP_NORMAL, text_group);
+
 	return props;
 }
 
@@ -2817,6 +2939,13 @@ void filter_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "irl_detect_res", 960);
 	obs_data_set_default_bool(settings, "scrfd_use_directml", true);
 	obs_data_set_default_bool(settings, "crowd_tracker_mode", false);
+
+	// Optional ONNX DBNet text blur defaults (OFF by default).
+	obs_data_set_default_bool(settings, "blur_text", false);
+	obs_data_set_default_int(settings, "text_threshold", 30);
+	obs_data_set_default_int(settings, "text_mask_padding", 25);
+	obs_data_set_default_int(settings, "text_stride", 2);
+	obs_data_set_default_bool(settings, "text_use_directml", true);
 
 	obs_data_set_default_int(settings, "mask_type", static_cast<long long>(MaskType::Blur));
 	obs_data_set_default_int(settings, "strength", 100);

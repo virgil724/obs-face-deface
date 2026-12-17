@@ -33,16 +33,24 @@
 
 ## 安裝預先建置的版本
 
-1. 關閉 OBS。
-2. 從 [Releases](https://github.com/virgil724/obs-face-deface/releases) 下載 zip。
-3. 解壓縮到 OBS 安裝目錄（預設 `C:\Program Files\obs-studio`），讓 `obs-plugins` 與 `data` 資料夾和原有的合併。需要系統管理員權限。
+### 推薦：Windows 一鍵安裝程式（EXE）
+
+1. 關閉 OBS Studio。
+2. 從 [Releases](https://github.com/virgil724/obs-face-deface/releases) 下載 `obs-face-deface-<版本>-windows-x64-installer.exe`。
+3. 執行安裝精靈（支援繁體中文與英文介面），預設安裝至 OBS Studio 28+ 外掛目錄 `%ProgramData%\obs-studio\plugins\obs-face-deface`（亦可自訂安裝路徑）。若 OBS 仍在執行，安裝精靈會提示您先關閉 OBS。
 4. 開啟 OBS，在來源上按右鍵 → 濾鏡 → 效果濾鏡 → 新增「人臉遮罩 (MediaPipe)」。
 
-DLL 沒有數位簽章。
+**移除外掛**：關閉 OBS 後，前往 Windows「設定 → 應用程式 → 已安裝的應用程式」，找到 **OBS Face Mask (obs-face-deface)** 並點選解除安裝，即可完整移除外掛 DLL、模型與資料檔案。
+
+### 替代方式：免安裝版（Portable ZIP）
+
+若使用攜帶版 OBS 或偏好手動部署，可從 [Releases](https://github.com/virgil724/obs-face-deface/releases) 下載 `obs-face-deface-<版本>-windows-x64.zip`，關閉 OBS 後解壓縮至 OBS 目錄（例如 `C:\Program Files\obs-studio` 或攜帶版資料夾），讓 `obs-plugins` 與 `data` 資料夾與原有的合併。
+
+若發行版本未使用數位簽章，Windows SmartScreen 可能會顯示警告，點選「其他資訊 → 仍要執行」即可。
 
 ## 建置
 
-需要 CMake 3.21 以上、Visual Studio 2026（C++ 工作負載），以及已建置 libobs 的 OBS 原始碼（預設在 `external/obs-studio`，可用 `OBS_STUDIO_DIR` 指定）。
+需要 CMake 3.21 以上、Visual Studio 2026（C++ 工作負載），以及已建置 libobs 的 OBS 原始碼（預設在 `external/obs-studio`，可用 `OBS_STUDIO_DIR` 指定）或預先建置的 OBS 開發套件（透過 `CMAKE_PREFIX_PATH` 或 `OBS_LIBRARY` / `OBS_INCLUDE_DIR` 指定）。
 
 ```powershell
 pwsh scripts/setup-deps.ps1

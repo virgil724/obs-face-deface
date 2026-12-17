@@ -50,21 +50,34 @@ jobs:
         id: obs-devel
         uses: norihiro/obs-studio-devel-action@v3
         with:
-          obs-version: '30.2.3'
+          obs: '30.2.3'
+          qt: false
 
       - name: Configure CMake (windows-x64 preset)
         shell: pwsh
         env:
-          OBS_DEVEL_PATH: ${{ steps.obs-devel.outputs.path }}
+          OBS_CMAKE_OPTIONS: ${{ steps.obs-devel.outputs.PLUGIN_CMAKE_OPTIONS_PS }}
         run: |
           $cmakeArgs = @("--preset", "windows-x64")
-          if (-not [string]::IsNullOrWhiteSpace($env:OBS_DEVEL_PATH)) {
-            $prefixPath = $env:OBS_DEVEL_PATH
-            if (-not [string]::IsNullOrWhiteSpace($env:CMAKE_PREFIX_PATH)) {
-              $prefixPath = "$prefixPath;$env:CMAKE_PREFIX_PATH"
+          $obsPrefix = $null
+          if ($env:OBS_CMAKE_OPTIONS -match '-DCMAKE_PREFIX_PATH=("[^"]+"|[^\s]+)') {
+            $candidate = $Matches[1].Trim('"')
+            if (Test-Path $candidate) {
+              $obsPrefix = $candidate
             }
-            $cmakeArgs += "-DCMAKE_PREFIX_PATH=$prefixPath"
           }
+          if (-not $obsPrefix -and (Test-Path "obs-build-dependencies/plugin-deps-x64")) {
+            $obsPrefix = (Resolve-Path "obs-build-dependencies/plugin-deps-x64").Path
+          }
+          if ([string]::IsNullOrWhiteSpace($obsPrefix)) {
+            throw "Could not locate OBS development prefix from obs-studio-devel-action output or obs-build-dependencies/plugin-deps-x64."
+          }
+          Write-Host "Using OBS development prefix: $obsPrefix"
+          $prefixPath = $obsPrefix
+          if (-not [string]::IsNullOrWhiteSpace($env:CMAKE_PREFIX_PATH)) {
+            $prefixPath = "$prefixPath;$env:CMAKE_PREFIX_PATH"
+          }
+          $cmakeArgs += "-DCMAKE_PREFIX_PATH=$prefixPath"
           cmake @cmakeArgs
 
       - name: Build plugin and unit tests

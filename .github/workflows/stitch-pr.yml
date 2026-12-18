@@ -181,7 +181,8 @@ jobs:
             3. Build and test as described below. Fix whatever fails.
             4. Review the change for real problems: bugs, crashes, broken edge cases, security issues, and behavior
                that contradicts the PR description. Fix the ones you are confident about. Do not refactor, restyle
-               or touch unrelated code. Never edit anything under `.github/`.
+               or touch unrelated code. Never edit anything under `.github/` unless the build notes below
+               explicitly ask for it.
             5. Build and test again after your changes.
             6. Commit with clear messages and push with a plain `git push`. Never force-push.
                If nothing needed changing, push nothing.

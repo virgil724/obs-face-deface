@@ -58,6 +58,12 @@ check)
       jq -r '.[] | select(.status == "completed" and (.conclusion | IN("success", "skipped", "neutral") | not)) | "- [\(.name)](\(.html_url))"' <<<"$runs"
       rc=1
     fi
+    # Once both the DBNet text detector and the Windows CI are in, Windows ctest must run text_detector too.
+    win=.github/workflows/build-windows.yml
+    if [ -f "$win" ] && grep -rqs 'NAME text_detector' --include=CMakeLists.txt . \
+       && ! grep -q 'text_detector' "$win"; then
+      echo "- **FAIL**: \`text_detector\` is a ctest target but \`$win\`'s ctest filter does not run it"; rc=1
+    fi
     if [ "$rc" = 0 ]; then
       jq -e --arg r "$REQUIRED" 'any(.[]; .name == $r and .conclusion == "success")' <<<"$runs" >/dev/null || { echo "- **FAIL**: \`$REQUIRED\` did not succeed"; rc=1; }
     fi

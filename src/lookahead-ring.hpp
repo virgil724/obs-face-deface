@@ -31,6 +31,38 @@ struct BoxClusterMeta {
 
 namespace box_merge {
 
+// Frame size in pixels. The maskers draw circles (see face_circle() in mask-geometry.hpp), not
+// boxes, so merging must be proven in pixel space: the envelope's circle has to contain every
+// member's circle or the merge would weaken coverage.
+struct FrameSize {
+	float w = 1.0f;
+	float h = 1.0f;
+};
+
+constexpr float kProfileRadiusBoost = 0.35f; // keep in sync with mask-geometry.hpp
+
+template<typename Box>
+inline void mask_circle(const Box &b, const FrameSize &fs, float &cx, float &cy, float &r)
+{
+	const float bw = std::max(0.0f, b.width);
+	const float bh = std::max(0.0f, b.height);
+	cx = b.cx * fs.w;
+	cy = b.cy * fs.h;
+	r = std::max(bw * fs.w, bh * fs.h) / 1.7f * (1.0f + kProfileRadiusBoost * std::clamp(b.profile_risk, 0.0f, 1.0f));
+}
+
+// True when outer's fully-masked circle contains inner's. The fade zone scales with the inner
+// radius, so containing the inner circle also contains the feathered one.
+template<typename BoxA, typename BoxB>
+inline bool circle_contains(const BoxA &outer, const BoxB &inner, const FrameSize &fs)
+{
+	float ocx, ocy, orr, icx, icy, ir;
+	mask_circle(outer, fs, ocx, ocy, orr);
+	mask_circle(inner, fs, icx, icy, ir);
+	const float d = std::hypot(ocx - icx, ocy - icy);
+	return d + ir <= orr + 1e-3f;
+}
+
 constexpr float kIouThreshold = 0.15f;
 constexpr float kIosThreshold = 0.30f;
 constexpr float kCenterDistRatio = 0.70f;
@@ -38,36 +70,61 @@ constexpr float kMaxClusterWidthRatio = 2.25f;
 constexpr float kMaxClusterHeightRatio = 2.25f;
 constexpr float kMaxClusterAreaRatio = 3.50f;
 
+struct EnclosingBox {
+	float cx = 0.0f, cy = 0.0f, width = 0.0f, height = 0.0f, profile_risk = 0.0f;
+};
+
+// Smallest box (square in pixel space) whose mask circle contains both members' mask circles.
+// A plain bounding rectangle is NOT enough: the maskers draw circles, so a rectangular envelope's
+// circle can leave part of a member's fully-masked disc in the fade zone.
 template<typename BoxA, typename BoxB>
-inline bool strictly_encloses(const BoxA &outer, const BoxB &inner, float eps = 1e-5f)
+inline EnclosingBox enclosing_box(const BoxA &a, const BoxB &b, const FrameSize &fs)
+{
+	float acx, acy, ar, bcx, bcy, br;
+	mask_circle(a, fs, acx, acy, ar);
+	mask_circle(b, fs, bcx, bcy, br);
+	const float risk = std::clamp(std::max(a.profile_risk, b.profile_risk), 0.0f, 1.0f);
+	const float d = std::hypot(bcx - acx, bcy - acy);
+	float cx = acx, cy = acy, r = ar;
+	if (d + br <= ar) {
+		// a already contains b.
+	} else if (d + ar <= br) {
+		cx = bcx;
+		cy = bcy;
+		r = br;
+	} else {
+		r = 0.5f * (d + ar + br);
+		const float t = (r - ar) / d; // d > 0 here: neither circle contains the other
+		cx = acx + (bcx - acx) * t;
+		cy = acy + (bcy - acy) * t;
+	}
+	// Re-express in box terms under the merged (max) profile risk; the tiny inflation absorbs
+	// float rounding so containment holds when re-checked via circle_contains().
+	r = std::max(r, std::max(ar, br)) * 1.0001f;
+	const float side_px = 1.7f * r / (1.0f + kProfileRadiusBoost * risk);
+	EnclosingBox e;
+	e.cx = cx / fs.w;
+	e.cy = cy / fs.h;
+	e.width = side_px / fs.w;
+	e.height = side_px / fs.h;
+	e.profile_risk = std::max(a.profile_risk, b.profile_risk);
+	return e;
+}
+
+template<typename BoxA, typename BoxB>
+inline bool strictly_encloses(const BoxA &outer, const BoxB &inner, const FrameSize &fs)
 {
 	if (!std::isfinite(outer.cx) || !std::isfinite(outer.cy) || !std::isfinite(outer.width) ||
 	    !std::isfinite(outer.height) || !std::isfinite(inner.cx) || !std::isfinite(inner.cy) ||
 	    !std::isfinite(inner.width) || !std::isfinite(inner.height)) {
 		return false;
 	}
-	const float ow = std::max(0.0f, outer.width);
-	const float oh = std::max(0.0f, outer.height);
-	const float iw = std::max(0.0f, inner.width);
-	const float ih = std::max(0.0f, inner.height);
-
-	const float ox0 = outer.cx - 0.5f * ow;
-	const float ox1 = outer.cx + 0.5f * ow;
-	const float oy0 = outer.cy - 0.5f * oh;
-	const float oy1 = outer.cy + 0.5f * oh;
-
-	const float ix0 = inner.cx - 0.5f * iw;
-	const float ix1 = inner.cx + 0.5f * iw;
-	const float iy0 = inner.cy - 0.5f * ih;
-	const float iy1 = inner.cy + 0.5f * ih;
-
-	return ox0 <= ix0 + eps && ox1 >= ix1 - eps && oy0 <= iy0 + eps && oy1 >= iy1 - eps &&
-	       outer.profile_risk >= inner.profile_risk - eps;
+	return circle_contains(outer, inner, fs);
 }
 
 template<typename BoxA, typename BoxB>
 inline bool can_merge(const BoxA &a, const BoxB &b, const BoxClusterMeta &meta_a, const BoxClusterMeta &meta_b,
-		      float &out_score)
+		      float &out_score, const FrameSize &fs)
 {
 	if (!std::isfinite(a.cx) || !std::isfinite(a.cy) || !std::isfinite(a.width) || !std::isfinite(a.height) ||
 	    !std::isfinite(b.cx) || !std::isfinite(b.cy) || !std::isfinite(b.width) || !std::isfinite(b.height)) {
@@ -116,19 +173,17 @@ inline bool can_merge(const BoxA &a, const BoxB &b, const BoxClusterMeta &meta_a
 	if (!spatial_overlap)
 		return false;
 
-	// If one box already encloses the other, merging adds zero area expansion.
-	const bool one_encloses_other =
-		(ax0 <= bx0 + 1e-5f && ax1 >= bx1 - 1e-5f && ay0 <= by0 + 1e-5f && ay1 >= by1 - 1e-5f) ||
-		(bx0 <= ax0 + 1e-5f && bx1 >= ax1 - 1e-5f && by0 <= ay0 + 1e-5f && by1 >= ay1 - 1e-5f);
-	if (!one_encloses_other) {
-		const float mw = std::max(ax1, bx1) - std::min(ax0, bx0);
-		const float mh = std::max(ay1, by1) - std::min(ay0, by0);
+	// Privacy: the merged box's mask circle contains both members' mask circles by construction
+	// (see enclosing_box). If one circle already contains the other, merging adds no expansion.
+	const EnclosingBox env = enclosing_box(a, b, fs);
+	if (!(circle_contains(env, a, fs) && circle_contains(env, b, fs)))
+		return false;
+	if (!(circle_contains(a, b, fs) || circle_contains(b, a, fs))) {
 		const float ref_w = std::max({meta_a.max_member_w, meta_b.max_member_w, 1e-5f});
 		const float ref_h = std::max({meta_a.max_member_h, meta_b.max_member_h, 1e-5f});
-
-		if (mw > ref_w * kMaxClusterWidthRatio || mh > ref_h * kMaxClusterHeightRatio)
+		if (env.width > ref_w * kMaxClusterWidthRatio || env.height > ref_h * kMaxClusterHeightRatio)
 			return false;
-		if ((mw * mh) > (ref_w * ref_h) * kMaxClusterAreaRatio)
+		if ((env.width * env.height) > (ref_w * ref_h) * kMaxClusterAreaRatio)
 			return false;
 	}
 
@@ -137,23 +192,20 @@ inline bool can_merge(const BoxA &a, const BoxB &b, const BoxClusterMeta &meta_a
 }
 
 template<typename BoxDst, typename BoxSrc>
-inline void merge_envelope(BoxDst &dst, const BoxSrc &src, BoxClusterMeta &dst_meta, const BoxClusterMeta &src_meta)
+inline void merge_envelope(BoxDst &dst, const BoxSrc &src, BoxClusterMeta &dst_meta, const BoxClusterMeta &src_meta,
+			   const FrameSize &fs)
 {
-	const float dw = std::max(0.0f, dst.width);
-	const float dh = std::max(0.0f, dst.height);
-	const float sw = std::max(0.0f, src.width);
-	const float sh = std::max(0.0f, src.height);
-
-	const float x0 = std::min(dst.cx - 0.5f * dw, src.cx - 0.5f * sw);
-	const float y0 = std::min(dst.cy - 0.5f * dh, src.cy - 0.5f * sh);
-	const float x1 = std::max(dst.cx + 0.5f * dw, src.cx + 0.5f * sw);
-	const float y1 = std::max(dst.cy + 0.5f * dh, src.cy + 0.5f * sh);
-
-	dst.cx = 0.5f * (x0 + x1);
-	dst.cy = 0.5f * (y0 + y1);
-	dst.width = x1 - x0;
-	dst.height = y1 - y0;
-	dst.profile_risk = std::max(dst.profile_risk, src.profile_risk);
+	const float risk = std::max(dst.profile_risk, src.profile_risk);
+	if (circle_contains(dst, src, fs)) {
+		// dst already covers src: keep its geometry (exact frame-t boxes stay untouched).
+	} else {
+		const EnclosingBox e = enclosing_box(dst, src, fs);
+		dst.cx = e.cx;
+		dst.cy = e.cy;
+		dst.width = e.width;
+		dst.height = e.height;
+	}
+	dst.profile_risk = risk;
 	if constexpr (requires { dst.score; src.score; }) {
 		if (src.score > dst.score) {
 			dst.score = src.score;
@@ -166,20 +218,21 @@ inline void merge_envelope(BoxDst &dst, const BoxSrc &src, BoxClusterMeta &dst_m
 }
 
 template<typename Box, typename SrcBox>
-inline void merge_candidate(std::vector<Box> &clusters, std::vector<BoxClusterMeta> &meta, const SrcBox &cand)
+inline void merge_candidate(std::vector<Box> &clusters, std::vector<BoxClusterMeta> &meta, const SrcBox &cand,
+			    const FrameSize &fs)
 {
 	const BoxClusterMeta cand_meta{std::max(0.0f, cand.width), std::max(0.0f, cand.height)};
 	size_t best_idx = clusters.size();
 	float best_score = -1.0f;
 	for (size_t i = 0; i < clusters.size(); ++i) {
 		float score = 0.0f;
-		if (can_merge(clusters[i], cand, meta[i], cand_meta, score) && score > best_score) {
+		if (can_merge(clusters[i], cand, meta[i], cand_meta, score, fs) && score > best_score) {
 			best_score = score;
 			best_idx = i;
 		}
 	}
 	if (best_idx < clusters.size()) {
-		merge_envelope(clusters[best_idx], cand, meta[best_idx], cand_meta);
+		merge_envelope(clusters[best_idx], cand, meta[best_idx], cand_meta, fs);
 	} else {
 		Box b{};
 		b.cx = cand.cx;
@@ -201,7 +254,8 @@ inline void merge_candidate(std::vector<Box> &clusters, std::vector<BoxClusterMe
 }
 
 template<typename Box>
-inline void consolidate_clusters(std::vector<Box> &clusters, std::vector<BoxClusterMeta> &meta)
+inline void consolidate_clusters(std::vector<Box> &clusters, std::vector<BoxClusterMeta> &meta,
+			       const FrameSize &fs, size_t protected_count = 0)
 {
 	bool merged_any = true;
 	while (merged_any) {
@@ -209,8 +263,10 @@ inline void consolidate_clusters(std::vector<Box> &clusters, std::vector<BoxClus
 		for (size_t i = 0; i < clusters.size(); ++i) {
 			for (size_t j = i + 1; j < clusters.size();) {
 				float score = 0.0f;
-				if (can_merge(clusters[i], clusters[j], meta[i], meta[j], score)) {
-					merge_envelope(clusters[i], clusters[j], meta[i], meta[j]);
+				// Never fuse two protected (exact frame-t) faces with each other.
+				if (j >= protected_count &&
+				    can_merge(clusters[i], clusters[j], meta[i], meta[j], score, fs)) {
+					merge_envelope(clusters[i], clusters[j], meta[i], meta[j], fs);
 					clusters.erase(clusters.begin() + static_cast<ptrdiff_t>(j));
 					meta.erase(meta.begin() + static_cast<ptrdiff_t>(j));
 					merged_any = true;
@@ -224,8 +280,12 @@ inline void consolidate_clusters(std::vector<Box> &clusters, std::vector<BoxClus
 
 template<typename TrackedBox>
 inline void merge_detections_into_tracked(std::vector<TrackedBox> &out, std::vector<BoxClusterMeta> &meta_scratch,
-					  const std::vector<FaceDetection> &detections, size_t start_index = 0)
+					  const std::vector<FaceDetection> &detections, const FrameSize &fs,
+					  size_t start_index = 0)
 {
+	// The faces already in `out` on entry are exact frame-t faces: they may absorb lookahead
+	// detections (circle-containment checked) but are never fused with each other.
+	const size_t protected_count = out.size();
 	meta_scratch.clear();
 	const size_t incoming = start_index < detections.size() ? (detections.size() - start_index) : 0;
 	meta_scratch.reserve(out.size() + incoming);
@@ -233,10 +293,10 @@ inline void merge_detections_into_tracked(std::vector<TrackedBox> &out, std::vec
 		meta_scratch.push_back({std::max(0.0f, existing.width), std::max(0.0f, existing.height)});
 
 	for (size_t i = start_index; i < detections.size(); ++i)
-		merge_candidate(out, meta_scratch, detections[i]);
+		merge_candidate(out, meta_scratch, detections[i], fs);
 
 	if (out.size() > 1)
-		consolidate_clusters(out, meta_scratch);
+		consolidate_clusters(out, meta_scratch, fs, protected_count);
 }
 
 } // namespace box_merge

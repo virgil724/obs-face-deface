@@ -310,6 +310,7 @@ struct Filter {
 	std::unique_ptr<GpuLookaheadPool> lookahead_pool;
 	uint64_t last_ring_frame = 0;
 	LookaheadReleaseDecision last_release_dec{};
+	std::vector<BoxClusterMeta> merge_meta_scratch;
 	bool was_lookahead_active = false;
 	std::atomic<float> effective_delay_ms{0.0f};
 	std::atomic<bool> vram_clamped{false};
@@ -2130,8 +2131,9 @@ void filter_render(void *data, gs_effect_t *)
 			// so fast emerging motion is pre-masked without duplicating stickers or GPU draw work.
 			const size_t exact_n = std::min<size_t>(dec.exact_face_count, dec.faces.size());
 			if (exact_n < dec.faces.size()) {
-				std::vector<BoxClusterMeta> merge_meta;
-				box_merge::merge_detections_into_tracked(mask_faces, merge_meta, dec.faces, exact_n);
+				box_merge::merge_detections_into_tracked(
+					mask_faces, f->merge_meta_scratch, dec.faces,
+					{static_cast<float>(width), static_cast<float>(height)}, exact_n);
 			}
 		}
 	}

@@ -30,9 +30,10 @@ LiveConfig sanitize_live_config(const LiveConfig &in)
 }
 
 void merge_detection_union(std::vector<TrackedFace> &out, std::vector<BoxClusterMeta> &meta_scratch,
-			   const std::vector<FaceDetection> &detections)
+			   const std::vector<FaceDetection> &detections, uint32_t width, uint32_t height)
 {
-	box_merge::merge_detections_into_tracked(out, meta_scratch, detections);
+	box_merge::merge_detections_into_tracked(out, meta_scratch, detections,
+						 {static_cast<float>(width), static_cast<float>(height)});
 }
 
 } // namespace
@@ -580,7 +581,7 @@ bool RelayPipeline::process_frame(const uint8_t *in_rgba, uint8_t *out_rgba, uin
 			if (!fail_closed) {
 				const auto &predicted = tracker_.predict(dec.capture_ns);
 				faces_to_mask_scratch_.assign(predicted.begin(), predicted.end());
-				merge_detection_union(faces_to_mask_scratch_, merge_meta_scratch_, dec.faces);
+				merge_detection_union(faces_to_mask_scratch_, merge_meta_scratch_, dec.faces, width, height);
 				if (cfg.blur_text) {
 					text_hold_.resolve(dec.capture_ns, text_hold_ms, active_text_mask,
 							   active_text_boxes);

@@ -797,17 +797,78 @@ template<typename Box> bool point_in_any_box(float px, float py, const std::vect
 	return false;
 }
 
+static const box_merge::FrameSize kFs{1920.0f, 1080.0f};
+
+// The maskers draw circles (face_circle), so coverage is judged on circles, not rectangle corners:
+// every input's fully-masked disc must lie inside some output's fully-masked disc.
 template<typename Box> void check_all_corners_covered(const std::vector<FaceDetection> &inputs, const std::vector<Box> &outputs)
 {
 	for (const FaceDetection &d : inputs) {
-		const float x0 = d.cx - 0.5f * d.width;
-		const float x1 = d.cx + 0.5f * d.width;
-		const float y0 = d.cy - 0.5f * d.height;
-		const float y1 = d.cy + 0.5f * d.height;
-		CHECK(point_in_any_box(x0, y0, outputs));
-		CHECK(point_in_any_box(x1, y0, outputs));
-		CHECK(point_in_any_box(x0, y1, outputs));
-		CHECK(point_in_any_box(x1, y1, outputs));
+		bool ok = false;
+		for (const Box &o : outputs)
+			ok = ok || box_merge::circle_contains(o, d, kFs);
+		CHECK(ok);
+	}
+}
+
+// True when every input's mask circle (what the masker draws) is inside some output's circle.
+template<typename Box> bool circles_covered(const std::vector<FaceDetection> &inputs, const std::vector<Box> &outputs)
+{
+	for (const FaceDetection &d : inputs) {
+		bool ok = false;
+		for (const Box &o : outputs)
+			ok = ok || box_merge::circle_contains(o, d, kFs);
+		if (!ok)
+			return false;
+	}
+	return true;
+}
+
+void test_box_merge_circle_coverage()
+{
+	// Diagonally offset square faces: rectangle-envelope merge would leave part of each fully
+	// masked disc in the fade zone. Must stay separate (or be covered by circle containment).
+	const float P = 100.0f;
+	FaceDetection a{}, b{};
+	a.cx = 0.30f; a.cy = 0.40f; a.width = P / 1920.0f; a.height = P / 1080.0f;
+	b = a;
+	b.cx += 0.6f * P / 1920.0f;
+	b.cy += 0.6f * P / 1080.0f;
+	std::vector<TrackedFace> out;
+	std::vector<BoxClusterMeta> meta;
+	box_merge::merge_detections_into_tracked(out, meta, {a, b}, kFs);
+	CHECK(circles_covered({a, b}, out));
+
+	// Exact frame-t tracked faces are never fused with each other.
+	std::vector<TrackedFace> tracked = {{a.cx, a.cy, a.width, a.height, 0.0f, 0.0f},
+					    {b.cx, b.cy, b.width, b.height, 0.0f, 0.0f}};
+	std::vector<BoxClusterMeta> meta2;
+	box_merge::merge_detections_into_tracked(tracked, meta2, {}, kFs);
+	CHECK(tracked.size() == 2);
+	// Two overlapping exact faces stay separate even when a lookahead detection arrives.
+	FaceDetection c = a;
+	box_merge::merge_detections_into_tracked(tracked, meta2, {c}, kFs);
+	CHECK(tracked.size() == 2);
+	CHECK(circles_covered({a, b, c}, tracked));
+
+	// Randomised: whatever merges, every input circle stays inside an output circle.
+	uint32_t rng = 12345u;
+	auto rnd = [&]() { rng = rng * 1664525u + 1013904223u; return static_cast<float>(rng >> 8) / 16777216.0f; };
+	for (int iter = 0; iter < 200; ++iter) {
+		std::vector<FaceDetection> in;
+		for (int i = 0; i < 8; ++i) {
+			FaceDetection d{};
+			d.cx = 0.4f + 0.1f * rnd();
+			d.cy = 0.4f + 0.1f * rnd();
+			d.width = (60.0f + 60.0f * rnd()) / 1920.0f;
+			d.height = (60.0f + 80.0f * rnd()) / 1080.0f;
+			d.profile_risk = rnd();
+			in.push_back(d);
+		}
+		std::vector<TrackedFace> o;
+		std::vector<BoxClusterMeta> m;
+		box_merge::merge_detections_into_tracked(o, m, in, kFs);
+		CHECK(circles_covered(in, o));
 	}
 }
 
@@ -891,7 +952,7 @@ void test_lookahead_ring_union_dedup_and_conservative_merge()
 		for (const FaceDetection &d : slot_inputs[0])
 			tracked.push_back({d.cx, d.cy, d.width, d.height, d.angle, d.profile_risk});
 		std::vector<BoxClusterMeta> meta;
-		box_merge::merge_detections_into_tracked(tracked, meta, dec.faces);
+		box_merge::merge_detections_into_tracked(tracked, meta, dec.faces, kFs);
 		CHECK(tracked.size() == static_cast<size_t>(kFaces));
 		check_all_corners_covered(all_inputs, tracked);
 	}
@@ -924,7 +985,7 @@ void test_lookahead_ring_union_dedup_and_conservative_merge()
 			make_face(0.20f, 0.50f, 0.10f),
 			make_face(0.45f, 0.50f, 0.10f),
 		};
-		box_merge::merge_detections_into_tracked(out, meta, separated);
+		box_merge::merge_detections_into_tracked(out, meta, separated, kFs);
 		CHECK(out.size() == 2);
 		check_all_corners_covered(separated, out);
 	}
@@ -946,7 +1007,7 @@ void test_lookahead_ring_union_dedup_and_conservative_merge()
 			d.score = 0.9f;
 			dense_row.push_back(d);
 		}
-		box_merge::merge_detections_into_tracked(out, meta, dense_row);
+		box_merge::merge_detections_into_tracked(out, meta, dense_row, kFs);
 		CHECK(out.size() >= 3); // Must not collapse all 6 into 1 giant mask
 		for (const TrackedFace &tf : out) {
 			CHECK(tf.width <= w * box_merge::kMaxClusterWidthRatio + 1e-4f);
@@ -971,6 +1032,7 @@ int main()
 	test_adaptive_privacy_floors();
 	test_safety_monitor_hub();
 	test_lookahead_ring_union_dedup_and_conservative_merge();
+	test_box_merge_circle_coverage();
 	std::printf("all privacy core tests passed\n");
 	return 0;
 }

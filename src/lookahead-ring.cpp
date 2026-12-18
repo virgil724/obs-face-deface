@@ -203,6 +203,8 @@ LookaheadReleaseDecision LookaheadRing::pop_release()
 	}
 
 	bool has_future_detection = false;
+	const box_merge::FrameSize fs{static_cast<float>(std::max(1u, config_.frame_width)),
+				      static_cast<float>(std::max(1u, config_.frame_height))};
 	if (config_.lookahead_union) {
 		future_merge_scratch_.clear();
 		future_meta_scratch_.clear();
@@ -218,7 +220,7 @@ LookaheadReleaseDecision LookaheadRing::pop_release()
 				// conservative bounding envelopes so emerging or fast-moving faces and text
 				// are pre-covered without O(L * F) duplicate masking work.
 				for (const FaceDetection &d : future.detections)
-					box_merge::merge_candidate(future_merge_scratch_, future_meta_scratch_, d);
+					box_merge::merge_candidate(future_merge_scratch_, future_meta_scratch_, d, fs);
 				if (future.text_mask.valid())
 					union_r8_masks(out.text_mask, future.text_mask);
 				out.text_boxes.insert(out.text_boxes.end(), future.text_boxes.begin(),
@@ -229,13 +231,13 @@ LookaheadReleaseDecision LookaheadRing::pop_release()
 	}
 	if (config_.lookahead_union && !future_merge_scratch_.empty()) {
 		if (future_merge_scratch_.size() > 1)
-			box_merge::consolidate_clusters(future_merge_scratch_, future_meta_scratch_);
+			box_merge::consolidate_clusters(future_merge_scratch_, future_meta_scratch_, fs);
 		const size_t exact_n = out.exact_face_count;
 		out.faces.reserve(exact_n + future_merge_scratch_.size());
 		for (const FaceDetection &merged : future_merge_scratch_) {
 			bool covered_by_exact = false;
 			for (size_t e = 0; e < exact_n; ++e) {
-				if (box_merge::strictly_encloses(out.faces[e], merged)) {
+				if (box_merge::strictly_encloses(out.faces[e], merged, fs)) {
 					covered_by_exact = true;
 					break;
 				}

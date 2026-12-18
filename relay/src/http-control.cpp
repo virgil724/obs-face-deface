@@ -769,6 +769,9 @@ panicBtn.addEventListener('contextmenu', (e)=>{ e.preventDefault(); });
 
 panicBtn.addEventListener('pointerdown', (e)=>{
   if(e.button && e.button !== 0) return;
+  // A stale suppression flag (hold ended without a click) must never swallow
+  // the next tap that activates Panic Blackout.
+  suppressNextClick = false;
   if(panicInFlight || authRequired) return;
   if(!panicState) return;
   suppressNextClick = true;

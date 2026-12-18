@@ -41,6 +41,7 @@ struct CliOptions {
 	bool raw_stdio = false;
 
 	std::string model_path;
+	std::string text_model_path;
 	std::string ort_lib_path;
 
 	uint32_t width = 0;
@@ -48,6 +49,7 @@ struct CliOptions {
 	double fps = 0.0;
 
 	int detect_res = 960;
+	int text_detect_res = 640;
 	float confidence = 0.35f;
 	relay::MaskStyle mask_type = relay::MaskStyle::Blur;
 	float strength = 1.0f;
@@ -58,6 +60,10 @@ struct CliOptions {
 	uint32_t delay_ms = 150;
 	bool lookahead_union = true;
 	bool motion_tripwire = false;
+	bool blur_text = false;
+	float text_threshold = 0.30f;
+	float text_mask_padding = 0.25f;
+	uint32_t text_stride = 2;
 
 	bool use_gpu = true;
 	int device_id = 0;
@@ -114,6 +120,12 @@ void print_help()
 		"      --delay-ms <0..500>      Lookahead ring buffer delay in ms (default: 150)\n"
 		"      --no-lookahead-union     Disable future-frame lookahead union\n"
 		"      --motion-tripwire        Enable full-frame blackout on sudden whip-pan/cut\n"
+		"      --text-model <path>      Optional DBNet ONNX text model (ch_PP-OCRv4_det_infer.onnx)\n"
+		"      --blur-text              Enable opt-in DBNet text blur (default: off)\n"
+		"      --text-threshold <0..1>  DBNet probability cutoff (default: 0.30)\n"
+		"      --text-mask-padding <f>  Text mask dilation padding [0..1] (default: 0.25)\n"
+		"      --text-stride <1..8>     Run DBNet every Nth frame (default: 2)\n"
+		"      --text-detect-res <px>   DBNet long-side input resolution (default: 640)\n"
 		"      --gpu / --cpu            Use CUDA/DirectML GPU (default) or force CPU EP\n"
 		"      --device-id <int>        GPU device index (default: 0)\n\n"
 		"FFmpeg & Audio Sync Options:\n"
@@ -195,6 +207,40 @@ bool parse_args(int argc, char **argv, CliOptions &opt, std::string &error)
 		} else if (key == "--model") {
 			if (!require_value(opt.model_path))
 				return false;
+		} else if (key == "--text-model") {
+			if (!require_value(opt.text_model_path))
+				return false;
+		} else if (key == "--blur-text") {
+			if (has_inline) {
+				if (!parse_bool_flag(inline_val, opt.blur_text)) {
+					error = "Invalid --blur-text value: " + std::string(inline_val);
+					return false;
+				}
+			} else {
+				opt.blur_text = true;
+			}
+		} else if (key == "--no-blur-text") {
+			opt.blur_text = false;
+		} else if (key == "--text-threshold") {
+			std::string v;
+			if (!require_value(v))
+				return false;
+			opt.text_threshold = std::strtof(v.c_str(), nullptr);
+		} else if (key == "--text-mask-padding") {
+			std::string v;
+			if (!require_value(v))
+				return false;
+			opt.text_mask_padding = std::strtof(v.c_str(), nullptr);
+		} else if (key == "--text-stride") {
+			std::string v;
+			if (!require_value(v))
+				return false;
+			opt.text_stride = static_cast<uint32_t>(std::max(1L, std::strtol(v.c_str(), nullptr, 10)));
+		} else if (key == "--text-detect-res") {
+			std::string v;
+			if (!require_value(v))
+				return false;
+			opt.text_detect_res = static_cast<int>(std::strtol(v.c_str(), nullptr, 10));
 		} else if (key == "--ort-lib") {
 			if (!require_value(opt.ort_lib_path))
 				return false;
@@ -441,6 +487,10 @@ int main(int argc, char **argv)
 	initial_state.config.coast_damping = opt.coast_damping;
 	initial_state.config.motion_tripwire = opt.motion_tripwire;
 	initial_state.config.crowd_mode = true;
+	initial_state.config.blur_text = opt.blur_text;
+	initial_state.config.text_threshold = opt.text_threshold;
+	initial_state.config.text_mask_padding = opt.text_mask_padding;
+	initial_state.config.text_stride = opt.text_stride;
 
 	if (!opt.state_file.empty()) {
 		std::string load_err;
@@ -471,9 +521,11 @@ int main(int argc, char **argv)
 	relay::PipelineConfig pcfg{};
 	pcfg.ort_lib_path = opt.ort_lib_path;
 	pcfg.model_path = opt.model_path;
+	pcfg.text_model_path = opt.text_model_path;
 	pcfg.use_gpu = opt.use_gpu;
 	pcfg.device_id = opt.device_id;
 	pcfg.detect_long_side = opt.detect_res;
+	pcfg.text_detect_long_side = opt.text_detect_res;
 	pcfg.nominal_fps = static_cast<float>(opt.fps > 0.0 ? opt.fps : 30.0);
 	pcfg.target_delay_ms = opt.delay_ms;
 	pcfg.lookahead_union = opt.lookahead_union;

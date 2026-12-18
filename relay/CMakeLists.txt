@@ -33,7 +33,9 @@ else()
     "${REPO_ROOT}/src/lookahead-ring.cpp"
     "${REPO_ROOT}/src/motion-tripwire.cpp"
     "${REPO_ROOT}/src/static-zones.cpp"
+    "${REPO_ROOT}/src/ort-runtime.cpp"
     "${REPO_ROOT}/src/onnx-scrfd-detector.cpp"
+    "${REPO_ROOT}/src/onnx-text-detector.cpp"
   )
   if(EXISTS "${REPO_ROOT}/src/face-types.cpp")
     list(APPEND RELAY_CORE_SOURCES "${REPO_ROOT}/src/face-types.cpp")

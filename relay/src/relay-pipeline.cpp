@@ -21,6 +21,11 @@ LiveConfig sanitize_live_config(const LiveConfig &in)
 	out.motion_threshold =
 		std::isfinite(in.motion_threshold) ? std::clamp(in.motion_threshold, 0.02f, 0.90f) : 0.14f;
 	out.motion_recovery_frames = std::clamp(in.motion_recovery_frames, 1u, 60u);
+	out.text_threshold =
+		std::isfinite(in.text_threshold) ? std::clamp(in.text_threshold, 0.05f, 0.95f) : 0.30f;
+	out.text_mask_padding =
+		std::isfinite(in.text_mask_padding) ? std::clamp(in.text_mask_padding, 0.0f, 1.0f) : 0.25f;
+	out.text_stride = std::clamp(in.text_stride, 1u, 8u);
 	return out;
 }
 
@@ -69,20 +74,26 @@ const char *stream_state_name(StreamState state)
 }
 
 RelayPipeline::RelayPipeline(const PipelineConfig &config, CustomDetectorFn custom_detector,
-			     std::string custom_provider_name)
+			     std::string custom_provider_name, CustomTextDetectorFn custom_text_detector)
 	: config_(config),
 	  custom_detector_(std::move(custom_detector)),
-	  custom_provider_name_(std::move(custom_provider_name))
+	  custom_provider_name_(std::move(custom_provider_name)),
+	  custom_text_detector_(std::move(custom_text_detector))
 {
 	config_.nominal_fps =
 		std::isfinite(config_.nominal_fps) ? std::clamp(config_.nominal_fps, 1.0f, 240.0f) : 30.0f;
 	config_.target_delay_ms = std::min(config_.target_delay_ms, kMaxRelayDelayMs);
 	config_.detect_long_side = std::clamp(config_.detect_long_side, 160, 2560);
+	config_.text_detect_long_side = std::clamp(config_.text_detect_long_side, 160, 1920);
 	config_.cpu_threads = std::clamp(config_.cpu_threads, 1, 32);
 
 	live_config_ = sanitize_live_config(config_.initial_live);
 	worker_confidence_.store(live_config_.confidence, std::memory_order_relaxed);
 	panic_.store(config_.initial_panic, std::memory_order_relaxed);
+	worker_blur_text_.store(live_config_.blur_text, std::memory_order_relaxed);
+	worker_text_threshold_.store(live_config_.text_threshold, std::memory_order_relaxed);
+	worker_text_mask_padding_.store(live_config_.text_mask_padding, std::memory_order_relaxed);
+	worker_text_stride_.store(live_config_.text_stride, std::memory_order_relaxed);
 
 	tracker_.set_crowd_mode(live_config_.crowd_mode);
 	tracker_.set_hold_ms(live_config_.hold_ms);
@@ -114,11 +125,15 @@ bool RelayPipeline::start()
 	stopping_ = false;
 	worker_initialized_.store(false, std::memory_order_release);
 	model_error_.store(false, std::memory_order_release);
+	text_model_error_.store(false, std::memory_order_release);
+	text_reload_requested_ = false;
 	started_ = true;
 
 	worker_thread_ = std::thread(&RelayPipeline::worker_loop, this);
 	init_cv_.wait(lock, [this]() { return worker_initialized_.load(std::memory_order_acquire) || stopping_; });
-	return !model_error_.load(std::memory_order_acquire);
+	return !model_error_.load(std::memory_order_acquire) &&
+	       !(worker_blur_text_.load(std::memory_order_acquire) &&
+		 text_model_error_.load(std::memory_order_acquire));
 }
 
 void RelayPipeline::stop()
@@ -145,17 +160,25 @@ void RelayPipeline::stop()
 void RelayPipeline::worker_loop()
 {
 	std::unique_ptr<OnnxScrfdDetector> scrfd;
+	std::unique_ptr<OnnxTextDetector> text_det;
 	std::string init_error;
+	std::string text_error;
 	std::string active_provider = "None";
 	std::string fallback_reason;
-	bool init_ok = false;
+	bool face_init_ok = false;
+	bool text_ready = false;
+	bool text_attempted = false;
+	uint64_t text_frame_counter = 0;
+	uint64_t text_generation = 0;
+	TextMaskBuffer last_text_mask;
+	std::vector<TextDetectionBox> last_text_boxes;
 
 	if (custom_detector_) {
 		active_provider = custom_provider_name_.empty() ? "Mock" : custom_provider_name_;
-		init_ok = true;
+		face_init_ok = true;
 	} else if (config_.model_path.empty()) {
 		init_error = "SCRFD model path is empty";
-		init_ok = false;
+		face_init_ok = false;
 	} else {
 		ScrfdDetectorOptions opts{};
 		opts.use_gpu = config_.use_gpu;
@@ -171,41 +194,126 @@ void RelayPipeline::worker_loop()
 		if (scrfd) {
 			active_provider = scrfd->active_provider();
 			fallback_reason = scrfd->fallback_reason();
-			init_ok = true;
+			face_init_ok = true;
 		} else {
-			init_ok = false;
+			face_init_ok = false;
 		}
 	}
+
+	auto sync_text_detector = [&]() {
+		const bool want_text = worker_blur_text_.load(std::memory_order_acquire);
+		if (!want_text) {
+			text_det.reset();
+			text_ready = false;
+			text_attempted = false;
+			text_error.clear();
+			text_frame_counter = 0;
+			last_text_mask.clear();
+			last_text_boxes.clear();
+			text_model_error_.store(false, std::memory_order_release);
+			return;
+		}
+		if (text_ready || text_attempted)
+			return;
+
+		text_attempted = true;
+		text_error.clear();
+		if (custom_text_detector_) {
+			text_ready = true;
+			text_model_error_.store(false, std::memory_order_release);
+		} else if (config_.text_model_path.empty()) {
+			text_ready = false;
+			text_error = "DBNet text model path is empty (configure --text-model)";
+			text_model_error_.store(true, std::memory_order_release);
+		} else {
+			TextDetectorOptions topts{};
+			topts.use_gpu = config_.use_gpu;
+			topts.device_id = config_.device_id;
+			topts.input_long_side = config_.text_detect_long_side;
+			topts.prob_threshold = worker_text_threshold_.load(std::memory_order_relaxed);
+			topts.mask_padding = worker_text_mask_padding_.load(std::memory_order_relaxed);
+			topts.cpu_threads = config_.cpu_threads;
+
+			text_det = OnnxTextDetector::create(config_.ort_lib_path, config_.text_model_path, topts,
+							    text_error);
+			if (text_det) {
+				text_ready = true;
+				text_model_error_.store(false, std::memory_order_release);
+			} else {
+				text_ready = false;
+				text_model_error_.store(true, std::memory_order_release);
+			}
+		}
+	};
+
+	sync_text_detector();
+	const bool text_err_now = worker_blur_text_.load(std::memory_order_acquire) &&
+				  text_model_error_.load(std::memory_order_acquire);
+	const bool any_model_err = !face_init_ok || text_err_now;
+	const std::string combined_err = !face_init_ok ? init_error : text_error;
 
 	{
 		std::lock_guard<std::mutex> tlock(telemetry_mutex_);
 		provider_name_ = active_provider;
 		provider_fallback_ = fallback_reason;
-		last_error_ = init_error;
+		last_error_ = combined_err;
 		telemetry_.active_provider = active_provider;
 		telemetry_.fallback_reason = fallback_reason;
-		telemetry_.last_error = init_error;
-		telemetry_.model_err = !init_ok;
+		telemetry_.last_error = combined_err;
+		telemetry_.model_err = any_model_err;
+		telemetry_.text_model_err = text_err_now;
 		recompute_status_locked();
 	}
 
-	model_error_.store(!init_ok, std::memory_order_release);
+	model_error_.store(!face_init_ok, std::memory_order_release);
 	worker_initialized_.store(true, std::memory_order_release);
 	init_cv_.notify_all();
 
 	for (;;) {
 		PendingFrame job{};
+		bool have_job = false;
+		bool reload = false;
 		{
 			std::unique_lock<std::mutex> lock(worker_mutex_);
-			worker_cv_.wait(lock, [this]() { return stopping_ || has_pending_; });
+			worker_cv_.wait(lock,
+					[this]() { return stopping_ || has_pending_ || text_reload_requested_; });
 			if (stopping_)
 				break;
-			job = std::move(pending_);
-			has_pending_ = false;
-			worker_busy_ = true;
+			if (text_reload_requested_) {
+				text_reload_requested_ = false;
+				reload = true;
+				worker_busy_ = true;
+			}
+			if (has_pending_) {
+				job = std::move(pending_);
+				has_pending_ = false;
+				have_job = true;
+				worker_busy_ = true;
+			}
 		}
 
-		if (init_ok && !job.pixels.empty() && job.width > 0 && job.height > 0) {
+		// A blur_text toggle can turn off and back on before this thread wakes, so
+		// it may never observe want_text == false. Retry a failed load on every
+		// toggle instead of relying on that reset.
+		if (reload && !text_ready)
+			text_attempted = false;
+		sync_text_detector();
+		const bool want_text = worker_blur_text_.load(std::memory_order_acquire);
+		const bool txt_err = want_text && text_model_error_.load(std::memory_order_acquire);
+		{
+			std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+			telemetry_.text_model_err = txt_err;
+			telemetry_.model_err = !face_init_ok || txt_err;
+			if (!face_init_ok)
+				last_error_ = init_error;
+			else if (txt_err)
+				last_error_ = text_error;
+			else if (!want_text && last_error_ == text_error)
+				last_error_.clear();
+			telemetry_.last_error = last_error_;
+		}
+
+		if (have_job && face_init_ok && !txt_err && !job.pixels.empty() && job.width > 0 && job.height > 0) {
 			const auto t0 = std::chrono::steady_clock::now();
 			std::vector<FaceDetection> faces;
 			std::string det_err;
@@ -219,11 +327,61 @@ void RelayPipeline::worker_loop()
 				ok = scrfd->detect(job.pixels.data(), job.width, job.height, faces, det_err);
 			}
 
+			bool text_ok = true;
+			TextMaskBuffer batch_text_mask;
+			std::vector<TextDetectionBox> batch_text_boxes;
+			if (ok && want_text) {
+				if (!text_ready) {
+					text_ok = false;
+					det_err = text_error.empty() ? "DBNet text detector not ready" : text_error;
+				} else {
+					// A resolution change bumps the generation; never reuse the
+					// previous source's mask on a stride-skipped frame.
+					if (job.generation != text_generation) {
+						text_generation = job.generation;
+						text_frame_counter = 0;
+						last_text_mask.clear();
+						last_text_boxes.clear();
+					}
+					const uint32_t stride =
+						std::max(worker_text_stride_.load(std::memory_order_relaxed), 1u);
+					const bool run_text_now =
+						(text_frame_counter % static_cast<uint64_t>(stride) == 0) ||
+						!last_text_mask.valid();
+					++text_frame_counter;
+					if (run_text_now) {
+						const float thr =
+							worker_text_threshold_.load(std::memory_order_relaxed);
+						const float pad =
+							worker_text_mask_padding_.load(std::memory_order_relaxed);
+						TextDetectionResult tres{};
+						if (custom_text_detector_) {
+							text_ok = custom_text_detector_(job.pixels.data(), job.width,
+											job.height, thr, pad, tres,
+											det_err);
+						} else if (text_det) {
+							text_det->set_prob_threshold(thr);
+							text_det->set_mask_padding(pad);
+							text_ok = text_det->detect(job.pixels.data(), job.width,
+										   job.height, tres, det_err);
+						}
+						if (text_ok) {
+							last_text_mask = std::move(tres.mask);
+							last_text_boxes = std::move(tres.boxes);
+						}
+					}
+					if (text_ok) {
+						batch_text_mask = last_text_mask;
+						batch_text_boxes = last_text_boxes;
+					}
+				}
+			}
+
 			const auto t1 = std::chrono::steady_clock::now();
 			const float infer_ms =
 				std::chrono::duration<float, std::milli>(t1 - t0).count();
 
-			if (ok) {
+			if (ok && text_ok) {
 				DetectionBatch batch{};
 				batch.capture_ns = job.capture_ns;
 				batch.generation = job.generation;
@@ -231,6 +389,12 @@ void RelayPipeline::worker_loop()
 				batch.inference_ms = infer_ms;
 				batch.faces = std::move(faces);
 				batch.model_ready = true;
+				batch.text_enabled = want_text;
+				batch.text_model_ready = !want_text || text_ready;
+				if (want_text) {
+					batch.text_mask = std::move(batch_text_mask);
+					batch.text_boxes = std::move(batch_text_boxes);
+				}
 
 				std::lock_guard<std::mutex> lock(worker_mutex_);
 				if (results_queue_.size() >= 32)
@@ -298,6 +462,7 @@ void RelayPipeline::configure_ring_for_resolution(uint32_t width, uint32_t heigh
 		slot_buf.resize(frame_bytes);
 
 	tracker_.reset();
+	text_hold_.reset();
 	motion_tripwire_.reset();
 	has_ever_detected_ = false;
 	last_detection_capture_ns_ = 0;
@@ -323,8 +488,12 @@ void RelayPipeline::drain_results(const LiveConfig &cfg)
 				filtered.push_back(f);
 		}
 
+		if (cfg.blur_text && batch.text_enabled)
+			text_hold_.update(batch.capture_ns, batch.text_mask, batch.text_boxes);
+
 		if (!ring_.is_bypassed() && batch.frame_id != 0)
-			ring_.submit_detection(batch.frame_id, filtered);
+			ring_.submit_detection(batch.frame_id, filtered, std::move(batch.text_mask),
+					       std::move(batch.text_boxes));
 
 		DetectionBatch tracker_batch;
 		tracker_batch.capture_ns = batch.capture_ns;
@@ -385,7 +554,9 @@ bool RelayPipeline::process_frame(const uint8_t *in_rgba, uint8_t *out_rgba, uin
 		std::memcpy(ring_frames_[push.gpu_slot].data(), in_rgba, frame_bytes);
 
 	// 4. Submit incoming frame to async detector worker (single-slot newest-frame-wins).
-	if (started_ && !model_error_.load(std::memory_order_acquire)) {
+	const bool face_model_err = model_error_.load(std::memory_order_acquire);
+	const bool text_model_err = cfg.blur_text && text_model_error_.load(std::memory_order_acquire);
+	if (started_ && !face_model_err && !text_model_err) {
 		{
 			std::lock_guard<std::mutex> lock(worker_mutex_);
 			pending_.pixels.resize(frame_bytes);
@@ -402,14 +573,21 @@ bool RelayPipeline::process_frame(const uint8_t *in_rgba, uint8_t *out_rgba, uin
 
 	// 5. Decide released frame & fail-closed status.
 	const bool panic = panic_.load(std::memory_order_acquire);
-	const bool model_err = model_error_.load(std::memory_order_acquire);
+	const bool model_err = face_model_err || text_model_err;
 	const bool not_ready = !started_ || !worker_initialized_.load(std::memory_order_acquire);
 	const uint64_t stale_ns = static_cast<uint64_t>(config_.stale_detection_ms) * 1000000ULL;
 	const bool detector_stalled = has_ever_detected_ && (capture_ns > last_detection_capture_ns_) &&
 				      ((capture_ns - last_detection_capture_ns_) > stale_ns);
 
+	const float fps = measured_fps_ > 0.0 ? static_cast<float>(measured_fps_) : config_.nominal_fps;
+	const uint32_t text_hold_ms =
+		std::max(cfg.hold_ms, text_mask_min_hold_ms(cfg.text_stride, fps > 0.0f ? 1000.0f / fps : 33.3f,
+							    last_inference_ms_));
+
 	bool fail_closed = false;
 	std::vector<TrackedFace> faces_to_mask;
+	TextMaskBuffer active_text_mask;
+	std::vector<TextDetectionBox> active_text_boxes;
 
 	if (!push.bypass) {
 		const LookaheadReleaseDecision dec = ring_.pop_release();
@@ -425,15 +603,32 @@ bool RelayPipeline::process_frame(const uint8_t *in_rgba, uint8_t *out_rgba, uin
 			if (!fail_closed) {
 				faces_to_mask = tracker_.predict(dec.capture_ns);
 				merge_detection_union(faces_to_mask, dec.faces);
+				if (cfg.blur_text) {
+					text_hold_.resolve(dec.capture_ns, text_hold_ms, active_text_mask,
+							   active_text_boxes);
+					if (dec.text_mask.valid()) {
+						if (active_text_mask.valid())
+							union_r8_masks(active_text_mask, dec.text_mask);
+						else
+							active_text_mask = dec.text_mask;
+					}
+					if (!dec.text_boxes.empty() && dec.text_boxes.size() > active_text_boxes.size())
+						active_text_boxes = dec.text_boxes;
+				}
 			}
 		}
 	} else {
 		if (out_rgba != in_rgba)
 			std::memcpy(out_rgba, in_rgba, frame_bytes);
 		fail_closed = model_err || not_ready || !has_ever_detected_ || detector_stalled;
-		if (!fail_closed)
+		if (!fail_closed) {
 			faces_to_mask = tracker_.predict(capture_ns);
+			if (cfg.blur_text)
+				text_hold_.resolve(capture_ns, text_hold_ms, active_text_mask, active_text_boxes);
+		}
 	}
+	if (!cfg.blur_text)
+		text_hold_.reset();
 
 	// 6. Apply masking / cover-all in-place on out_rgba.
 	MaskConfig mask_cfg{};
@@ -450,7 +645,9 @@ bool RelayPipeline::process_frame(const uint8_t *in_rgba, uint8_t *out_rgba, uin
 		masker_.apply_cover_all(out_rgba, width, height, width * 4u, mask_cfg);
 	} else {
 		const StaticZonesConfig *zones_ptr = cfg.static_zones.has_active_zones() ? &cfg.static_zones : nullptr;
-		masker_.apply(out_rgba, width, height, width * 4u, faces_to_mask, mask_cfg, zones_ptr);
+		const TextMaskBuffer *text_ptr =
+			(cfg.blur_text && active_text_mask.valid()) ? &active_text_mask : nullptr;
+		masker_.apply(out_rgba, width, height, width * 4u, faces_to_mask, mask_cfg, zones_ptr, text_ptr);
 	}
 
 	// 7. Update wall-clock FPS & telemetry snapshot.
@@ -469,8 +666,9 @@ bool RelayPipeline::process_frame(const uint8_t *in_rgba, uint8_t *out_rgba, uin
 		}
 	}
 
-	update_telemetry(cfg, static_cast<uint32_t>(faces_to_mask.size()), panic, fail_closed, motion_trip_active,
-			 model_err);
+	update_telemetry(cfg, static_cast<uint32_t>(faces_to_mask.size()),
+			 static_cast<uint32_t>(active_text_boxes.size()), panic, fail_closed, motion_trip_active,
+			 model_err, text_model_err);
 	return true;
 }
 
@@ -480,7 +678,7 @@ bool RelayPipeline::wait_for_idle(uint32_t timeout_ms)
 	if (!started_)
 		return true;
 	return idle_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
-				 [this]() { return (!has_pending_ && !worker_busy_) || stopping_; });
+				 [this]() { return (!has_pending_ && !worker_busy_ && !text_reload_requested_) || stopping_; });
 }
 
 void RelayPipeline::set_nominal_fps(float fps)
@@ -510,6 +708,7 @@ void RelayPipeline::reset_stream_state(float new_nominal_fps)
 	frame_height_ = 0;
 	ring_frames_.clear();
 	tracker_.reset();
+	text_hold_.reset();
 	motion_tripwire_.reset();
 	has_ever_detected_ = false;
 	last_detection_capture_ns_ = 0;
@@ -520,6 +719,7 @@ void RelayPipeline::reset_stream_state(float new_nominal_fps)
 		std::lock_guard<std::mutex> tlock(telemetry_mutex_);
 		telemetry_.fps = 0.0;
 		telemetry_.face_count = 0;
+		telemetry_.text_box_count = 0;
 		telemetry_.fail_closed = true;
 		telemetry_.motion_trip = false;
 		recompute_status_locked();
@@ -539,6 +739,7 @@ void RelayPipeline::set_stream_state(StreamState state, uint64_t reconnect_attem
 	if (state != StreamState::Streaming) {
 		telemetry_.fps = 0.0;
 		telemetry_.face_count = 0;
+		telemetry_.text_box_count = 0;
 	}
 	recompute_status_locked();
 }
@@ -566,14 +767,35 @@ bool RelayPipeline::is_panic() const
 void RelayPipeline::update_live_config(const LiveConfig &cfg)
 {
 	const LiveConfig sanitized = sanitize_live_config(cfg);
+	bool blur_text_changed = false;
 	{
 		std::lock_guard<std::mutex> lock(config_mutex_);
+		blur_text_changed = (live_config_.blur_text != sanitized.blur_text);
 		live_config_ = sanitized;
 	}
 	worker_confidence_.store(sanitized.confidence, std::memory_order_relaxed);
+	worker_blur_text_.store(sanitized.blur_text, std::memory_order_release);
+	worker_text_threshold_.store(sanitized.text_threshold, std::memory_order_relaxed);
+	worker_text_mask_padding_.store(sanitized.text_mask_padding, std::memory_order_relaxed);
+	worker_text_stride_.store(sanitized.text_stride, std::memory_order_relaxed);
+	// text_model_error_ is owned by the worker; readers already gate it on
+	// blur_text, so a stale error just keeps re-enabling fail-closed until the
+	// worker retries the load.
+	if (blur_text_changed) {
+		{
+			std::lock_guard<std::mutex> lock(worker_mutex_);
+			text_reload_requested_ = true;
+		}
+		worker_cv_.notify_one();
+	}
 	{
 		std::lock_guard<std::mutex> tlock(telemetry_mutex_);
 		telemetry_.config = sanitized;
+		if (!sanitized.blur_text) {
+			telemetry_.text_model_err = false;
+			telemetry_.model_err = model_error_.load(std::memory_order_acquire);
+		}
+		recompute_status_locked();
 	}
 	std::string err;
 	if (!config_.state_file_path.empty() && !persist_state(&err)) {
@@ -650,8 +872,8 @@ void RelayPipeline::recompute_status_locked()
 	telemetry_.status_label = label;
 }
 
-void RelayPipeline::update_telemetry(const LiveConfig &cfg, uint32_t face_count, bool panic, bool fail_closed,
-				     bool motion_trip, bool model_err)
+void RelayPipeline::update_telemetry(const LiveConfig &cfg, uint32_t face_count, uint32_t text_box_count, bool panic,
+				     bool fail_closed, bool motion_trip, bool model_err, bool text_model_err)
 {
 	std::lock_guard<std::mutex> tlock(telemetry_mutex_);
 	telemetry_.fps = measured_fps_;
@@ -660,6 +882,7 @@ void RelayPipeline::update_telemetry(const LiveConfig &cfg, uint32_t face_count,
 	telemetry_.last_error = last_error_;
 	telemetry_.inference_ms = last_inference_ms_;
 	telemetry_.face_count = face_count;
+	telemetry_.text_box_count = text_box_count;
 	telemetry_.effective_delay_ms = effective_delay_ms();
 	telemetry_.effective_delay_frames = effective_delay_frames();
 	telemetry_.frames_processed = frames_processed_;
@@ -669,6 +892,7 @@ void RelayPipeline::update_telemetry(const LiveConfig &cfg, uint32_t face_count,
 	telemetry_.fail_closed = fail_closed;
 	telemetry_.motion_trip = motion_trip;
 	telemetry_.model_err = model_err;
+	telemetry_.text_model_err = text_model_err;
 	telemetry_.config = cfg;
 	recompute_status_locked();
 }

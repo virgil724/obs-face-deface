@@ -57,6 +57,38 @@ enum class RasterMaskKind : uint8_t {
 	KeepMask = 2,
 };
 
+struct TextDetectionBox {
+	// Normalized to the image [0, 1], origin top-left.
+	float x = 0.0f;
+	float y = 0.0f;
+	float width = 0.0f;
+	float height = 0.0f;
+	float score = 0.0f;
+};
+
+struct TextMaskBuffer {
+	int width = 0;
+	int height = 0;
+	std::vector<uint8_t> data;
+
+	bool valid() const
+	{
+		return width > 0 && height > 0 &&
+		       data.size() >= static_cast<size_t>(width) * static_cast<size_t>(height);
+	}
+
+	void clear()
+	{
+		width = 0;
+		height = 0;
+		data.clear();
+	}
+};
+
+// Pixelwise max-union of `src` into `dst`. If `dst` is empty/invalid, copies `src`.
+// Resamples `src` cleanly if dimensions differ.
+void union_r8_masks(TextMaskBuffer &dst, const TextMaskBuffer &src);
+
 struct DetectionBatch {
 	uint64_t capture_ns = 0;
 	uint64_t generation = 0;
@@ -73,4 +105,10 @@ struct DetectionBatch {
 	int mask_width = 0;
 	int mask_height = 0;
 	std::vector<uint8_t> raster_mask;
+
+	// Dynamic ONNX DBNet text detection output (opt-in, empty when disabled).
+	bool text_enabled = false;
+	bool text_model_ready = true;
+	std::vector<TextDetectionBox> text_boxes;
+	TextMaskBuffer text_mask;
 };

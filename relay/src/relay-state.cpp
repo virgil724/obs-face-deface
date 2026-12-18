@@ -339,7 +339,11 @@ std::string serialize_persisted_state(const PersistedState &state)
 	   << "  \"crowd_mode\": " << (cfg.crowd_mode ? "true" : "false") << ",\n"
 	   << "  \"cover_all_style\": \"" << cover_all_style_name(cfg.cover_all_style) << "\",\n"
 	   << "  \"solid_color\": \"" << format_rgba_hex(cfg.solid_color) << "\",\n"
-	   << "  \"panic_color\": \"" << format_rgba_hex(cfg.panic_color) << "\"\n"
+	   << "  \"panic_color\": \"" << format_rgba_hex(cfg.panic_color) << "\",\n"
+	   << "  \"blur_text\": " << (cfg.blur_text ? "true" : "false") << ",\n"
+	   << "  \"text_threshold\": " << fmt_float(cfg.text_threshold, 3) << ",\n"
+	   << "  \"text_mask_padding\": " << fmt_float(cfg.text_mask_padding, 3) << ",\n"
+	   << "  \"text_stride\": " << cfg.text_stride << "\n"
 	   << "}\n";
 	return os.str();
 }
@@ -438,6 +442,26 @@ bool parse_persisted_state(std::string_view json, PersistedState &in_out, std::s
 		} else if (k == "panic_color") {
 			if (!parse_rgba_hex(v, tmp.config.panic_color)) {
 				error = "Invalid 'panic_color': " + v;
+				return false;
+			}
+		} else if (k == "blur_text" || k == "blur-text") {
+			if (!parse_bool_val(v, tmp.config.blur_text)) {
+				error = "Invalid boolean for 'blur_text': " + v;
+				return false;
+			}
+		} else if (k == "text_threshold" || k == "text-threshold") {
+			if (!parse_float_val(v, tmp.config.text_threshold)) {
+				error = "Invalid float for 'text_threshold': " + v;
+				return false;
+			}
+		} else if (k == "text_mask_padding" || k == "text-mask-padding") {
+			if (!parse_float_val(v, tmp.config.text_mask_padding)) {
+				error = "Invalid float for 'text_mask_padding': " + v;
+				return false;
+			}
+		} else if (k == "text_stride" || k == "text-stride") {
+			if (!parse_uint_val(v, tmp.config.text_stride)) {
+				error = "Invalid uint for 'text_stride': " + v;
 				return false;
 			}
 		}

@@ -20,7 +20,9 @@
 #include "lookahead-ring.hpp"
 #include "motion-tripwire.hpp"
 #include "onnx-scrfd-detector.hpp"
+#include "onnx-text-detector.hpp"
 #include "static-zones.hpp"
+#include "text-detector.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -75,6 +77,12 @@ struct LiveConfig {
 	RgbaColor solid_color{0, 0, 0, 255};
 	RgbaColor panic_color{0, 0, 0, 255};
 	StaticZonesConfig static_zones{};
+
+	// Optional ONNX DBNet text blur (opt-in, disabled by default for zero overhead).
+	bool blur_text = false;
+	float text_threshold = 0.30f;
+	float text_mask_padding = 0.25f;
+	uint32_t text_stride = 2;
 };
 
 struct PipelineConfig {
@@ -86,6 +94,10 @@ struct PipelineConfig {
 	int detect_long_side = 960;
 	float iou_threshold = 0.40f;
 	int cpu_threads = 4;
+
+	// Optional ONNX DBNet text detector configuration (loaded only when blur_text == true).
+	std::string text_model_path;
+	int text_detect_long_side = 640;
 
 	// Stream / Lookahead configuration.
 	float nominal_fps = 30.0f;
@@ -107,6 +119,7 @@ struct TelemetrySnapshot {
 	std::string last_error;
 	float inference_ms = 0.0f;
 	uint32_t face_count = 0;
+	uint32_t text_box_count = 0;
 	float effective_delay_ms = 0.0f;
 	uint32_t effective_delay_frames = 0;
 	uint64_t frames_processed = 0;
@@ -119,6 +132,7 @@ struct TelemetrySnapshot {
 	bool fail_closed = true;
 	bool motion_trip = false;
 	bool model_err = false;
+	bool text_model_err = false;
 
 	StreamState stream_state = StreamState::Streaming;
 	std::string stream_state_label = "streaming";
@@ -130,10 +144,11 @@ struct TelemetrySnapshot {
 	LiveConfig config{};
 };
 
-// Optional custom detector callback for unit testing without an ONNX model.
-// Returns true on success and fills `faces`; returns false and sets `error` on failure.
+// Optional custom detector callbacks for unit testing without ONNX models.
 using CustomDetectorFn = std::function<bool(const uint8_t *rgba, int width, int height,
 					    std::vector<FaceDetection> &faces, std::string &error)>;
+using CustomTextDetectorFn = std::function<bool(const uint8_t *rgba, int width, int height, float threshold,
+						float mask_padding, TextDetectionResult &out, std::string &error)>;
 
 class RelayPipeline {
 public:
@@ -141,7 +156,8 @@ public:
 	static constexpr uint32_t kMaxRelayDelayFrames = 30;
 
 	explicit RelayPipeline(const PipelineConfig &config, CustomDetectorFn custom_detector = nullptr,
-			       std::string custom_provider_name = "Mock");
+			       std::string custom_provider_name = "Mock",
+			       CustomTextDetectorFn custom_text_detector = nullptr);
 	~RelayPipeline();
 
 	RelayPipeline(const RelayPipeline &) = delete;
@@ -206,16 +222,21 @@ private:
 	void configure_ring_for_resolution(uint32_t width, uint32_t height);
 	void drain_results(const LiveConfig &cfg);
 	void recompute_status_locked();
-	void update_telemetry(const LiveConfig &cfg, uint32_t face_count, bool panic, bool fail_closed,
-			      bool motion_trip, bool model_err);
+	void update_telemetry(const LiveConfig &cfg, uint32_t face_count, uint32_t text_box_count, bool panic,
+			      bool fail_closed, bool motion_trip, bool model_err, bool text_model_err);
 
 	PipelineConfig config_{};
 	CustomDetectorFn custom_detector_;
 	std::string custom_provider_name_;
+	CustomTextDetectorFn custom_text_detector_;
 
 	// Live config & panic controls.
 	std::atomic<bool> panic_{false};
 	std::atomic<float> worker_confidence_{0.35f};
+	std::atomic<bool> worker_blur_text_{false};
+	std::atomic<float> worker_text_threshold_{0.30f};
+	std::atomic<float> worker_text_mask_padding_{0.25f};
+	std::atomic<uint32_t> worker_text_stride_{2};
 	mutable std::mutex config_mutex_;
 	LiveConfig live_config_{};
 	mutable std::mutex state_file_mutex_;
@@ -230,11 +251,13 @@ private:
 	bool stopping_ = false;
 	bool worker_busy_ = false;
 	bool has_pending_ = false;
+	bool text_reload_requested_ = false;
 	PendingFrame pending_{};
 	std::deque<DetectionBatch> results_queue_;
 
 	std::atomic<bool> worker_initialized_{false};
 	std::atomic<bool> model_error_{false};
+	std::atomic<bool> text_model_error_{false};
 
 	// Pipeline thread state (accessed on process_frame thread).
 	uint32_t frame_width_ = 0;
@@ -243,6 +266,7 @@ private:
 	LookaheadRing ring_;
 	std::vector<std::vector<uint8_t>> ring_frames_;
 	FaceTracker tracker_;
+	TextMaskTemporalHold text_hold_;
 	MotionTripwire motion_tripwire_;
 	FrameMasker masker_;
 

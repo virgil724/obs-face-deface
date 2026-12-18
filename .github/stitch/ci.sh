@@ -11,6 +11,8 @@ out="${RUNNER_TEMP:-/tmp}/stitch-ci.md"
 REQUIRED="Linux x64 Build & Test (relay + core)"
 OWN_JOBS='^(plan|gate-main|process.*)$'
 WAIT_MINUTES=60
+REQUIRED_WORKFLOW=build-linux.yml   # dispatched on the branch if REQUIRED never appears
+DISPATCH_AFTER_MINUTES=3
 
 case "${1:-}" in
 setup)
@@ -31,13 +33,21 @@ setup)
   ;;
 check)
   sha="${HEAD_SHA:-$(git rev-parse HEAD)}"
-  deadline=$(( $(date +%s) + WAIT_MINUTES * 60 ))
+  start=$(date +%s); deadline=$(( start + WAIT_MINUTES * 60 )); dispatched=false
   while :; do
     runs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?per_page=100" |
       jq --arg own "$OWN_JOBS" '[.check_runs[] | select(.name | test($own) | not) | {name, status, conclusion, html_url}]') || runs='[]'
     have_required=$(jq --arg r "$REQUIRED" 'any(.[]; .name == $r)' <<<"$runs")
     pending=$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")
     if [ "$have_required" = true ] && [ "$pending" = 0 ]; then break; fi
+    # Heads pushed before the CI existed (or pushes that did not trigger it) never get the check:
+    # run the CI on the branch ourselves; its check lands on the same head commit.
+    if [ "$have_required" != true ] && [ "$dispatched" = false ] && [ -n "${BRANCH:-}" ] \
+       && [ $(( $(date +%s) - start )) -ge $(( DISPATCH_AFTER_MINUTES * 60 )) ]; then
+      echo "::notice::\`$REQUIRED\` missing on ${sha:0:7}; dispatching $REQUIRED_WORKFLOW on $BRANCH"
+      gh workflow run "$REQUIRED_WORKFLOW" -R "$GITHUB_REPOSITORY" --ref "$BRANCH" || echo "::warning::dispatch failed (is $REQUIRED_WORKFLOW on $BRANCH?)"
+      dispatched=true
+    fi
     if [ "$(date +%s)" -ge "$deadline" ]; then break; fi
     sleep 30
   done

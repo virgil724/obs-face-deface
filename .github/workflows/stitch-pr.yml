@@ -28,7 +28,7 @@ permissions:
   pull-requests: write
   issues: write
   id-token: write
-  actions: read
+  actions: write   # ci.sh may dispatch the repo's own CI on a branch that never got it
   checks: read
 
 concurrency:
@@ -194,7 +194,8 @@ jobs:
                explicitly ask for it.
             5. Build and test again after your changes.
             6. Commit with clear messages and push with a plain `git push`. Never force-push.
-               If nothing needed changing, push nothing.
+               Always push the merge with main from step 1 if it created a commit, even when you changed
+               nothing else: the repository's CI has to run on the merged code.
 
             End with a short summary of what you changed and why.
 
@@ -229,6 +230,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ steps.sync.outputs.head }}
+          BRANCH: ${{ steps.state.outputs.branch }}
         run: |
           rc=0
           bash "$RUNNER_TEMP/stitch/ci.sh" setup || rc=$?   # main was merged in locally; deps may have changed

@@ -1,0 +1,226 @@
+name: build-windows
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows x64 Build, Test & Package
+    runs-on: windows-2025-vs2026
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract plugin version from CMakeLists.txt
+        id: version
+        shell: pwsh
+        run: |
+          $content = Get-Content -Raw -Path CMakeLists.txt
+          if ($content -notmatch 'project\s*\(\s*obs-face-deface\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
+            throw "Could not parse PROJECT_VERSION from CMakeLists.txt"
+          }
+          $ver = $Matches[1]
+          Write-Host "Detected plugin version: $ver"
+          "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Cache verified runtime dependencies and models
+        uses: actions/cache@v4
+        with:
+          path: |
+            external/mediapipe
+            external/onnxruntime-dml
+            data/models
+          key: windows-deps-${{ hashFiles('scripts/setup-deps.ps1') }}
+
+      - name: Fetch and SHA-256 verify dependencies
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/setup-deps.ps1
+
+      - name: Setup OBS Studio development files
+        id: obs-devel
+        uses: norihiro/obs-studio-devel-action@a590f7b96433360aab4f3d2dbc004d8408583e3d # v3
+        with:
+          obs: '30.2.3'
+          qt: false
+
+      - name: Configure CMake (windows-x64 preset)
+        shell: pwsh
+        run: |
+          # obs-studio-devel-action's Windows script unpacks the OBS plugin
+          # template into the workspace; its PLUGIN_CMAKE_OPTIONS point here as
+          # an MSYS-style path that pwsh cannot resolve, so use the location directly.
+          $obsPrefix = Join-Path $env:GITHUB_WORKSPACE "obs-build-dependencies/plugin-deps-x64"
+          if (-not (Test-Path $obsPrefix)) {
+            throw "OBS development prefix not found at $obsPrefix (obs-studio-devel-action layout changed?)"
+          }
+          Write-Host "Using OBS development prefix: $obsPrefix"
+          $prefixPath = $obsPrefix
+          if (-not [string]::IsNullOrWhiteSpace($env:CMAKE_PREFIX_PATH)) {
+            $prefixPath = "$prefixPath;$env:CMAKE_PREFIX_PATH"
+          }
+          cmake --preset windows-x64 "-DCMAKE_PREFIX_PATH=$prefixPath"
+
+      - name: Build plugin and unit tests
+        shell: pwsh
+        run: cmake --build --preset windows-x64
+
+      - name: Run unit tests (ctest)
+        shell: pwsh
+        run: ctest --preset windows-x64 -R "^(tracker|privacy_core|tasks_unit|scrfd_unit)$" --output-on-failure
+
+      - name: Verify staged binaries and data
+        shell: pwsh
+        run: |
+          $requiredFiles = @(
+            "build-plugin/stage/obs-plugins/64bit/obs-face-deface.dll",
+            "build-plugin/stage/obs-plugins/64bit/libmediapipe.dll",
+            "build-plugin/stage/obs-plugins/64bit/onnxruntime.dll",
+            "build-plugin/stage/obs-plugins/64bit/DirectML.dll",
+            "build-plugin/stage/data/obs-plugins/obs-face-deface/locale/en-US.ini",
+            "build-plugin/stage/data/obs-plugins/obs-face-deface/locale/zh-TW.ini",
+            "build-plugin/stage/data/obs-plugins/obs-face-deface/models/blaze_face_full_range.tflite",
+            "build-plugin/stage/data/obs-plugins/obs-face-deface/models/scrfd_10g.onnx",
+            "build-plugin/stage/data/obs-plugins/obs-face-deface/licenses/LICENSE",
+            "build-plugin/obs-face-deface.iss"
+          )
+          foreach ($f in $requiredFiles) {
+            if (-not (Test-Path $f)) {
+              throw "Required staged file missing: $f"
+            }
+          }
+          Write-Host "All required staged files verified."
+
+      - name: Optional Authenticode signing of obs-face-deface.dll
+        # Never expose the signing certificate to pull_request builds.
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CERT_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:CERT_PASSWORD)) {
+            Write-Host "Signing secrets not configured; skipping Authenticode signing of obs-face-deface.dll."
+            exit 0
+          }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            throw "signtool.exe not found in Windows SDK."
+          }
+          $tsUrl = if ([string]::IsNullOrWhiteSpace($env:TIMESTAMP_URL)) { "http://timestamp.digicert.com" } else { $env:TIMESTAMP_URL }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:CERT_PFX_BASE64))
+            & $signtool sign /fd SHA256 /tr $tsUrl /td SHA256 /f $pfxPath /p $env:CERT_PASSWORD "build-plugin\stage\obs-plugins\64bit\obs-face-deface.dll"
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed on obs-face-deface.dll (exit $LASTEXITCODE)" }
+          } finally {
+            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Create portable ZIP archive
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $zipPath = "dist/obs-face-deface-$env:VERSION-windows-x64.zip"
+          Compress-Archive -Path "build-plugin/stage/*" -DestinationPath $zipPath -Force
+          Write-Host "Created portable archive: $zipPath"
+
+      - name: Compile Inno Setup EXE installer
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          if (-not $iscc) {
+            $defaultIscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultIscc) {
+              $iscc = $defaultIscc
+            } else {
+              Write-Host "ISCC.exe not found; installing Inno Setup via Chocolatey..."
+              choco install innosetup -y --no-progress
+              $iscc = $defaultIscc
+            }
+          }
+          & $iscc "build-plugin\obs-face-deface.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed (exit $LASTEXITCODE)" }
+          $exeSrc = "build-plugin/installer/obs-face-deface-$env:VERSION-windows-x64-installer.exe"
+          if (-not (Test-Path $exeSrc)) {
+            throw "Expected installer not found at $exeSrc"
+          }
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Copy-Item -Path $exeSrc -Destination "dist/" -Force
+          Write-Host "Created installer: dist/obs-face-deface-$env:VERSION-windows-x64-installer.exe"
+
+      - name: Optional Authenticode signing of EXE installer
+        # Never expose the signing certificate to pull_request builds.
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CERT_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:CERT_PASSWORD)) {
+            Write-Host "Signing secrets not configured; skipping Authenticode signing of EXE installer."
+            exit 0
+          }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            throw "signtool.exe not found in Windows SDK."
+          }
+          $tsUrl = if ([string]::IsNullOrWhiteSpace($env:TIMESTAMP_URL)) { "http://timestamp.digicert.com" } else { $env:TIMESTAMP_URL }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          $exePath = "dist\obs-face-deface-$env:VERSION-windows-x64-installer.exe"
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:CERT_PFX_BASE64))
+            & $signtool sign /fd SHA256 /tr $tsUrl /td SHA256 /f $pfxPath /p $env:CERT_PASSWORD $exePath
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed on $exePath (exit $LASTEXITCODE)" }
+          } finally {
+            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: obs-face-deface-${{ steps.version.outputs.version }}-windows-x64
+          path: |
+            dist/obs-face-deface-${{ steps.version.outputs.version }}-windows-x64-installer.exe
+            dist/obs-face-deface-${{ steps.version.outputs.version }}-windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: obs-face-deface-${{ needs.build.outputs.version }}-windows-x64
+          path: dist
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/obs-face-deface-${{ needs.build.outputs.version }}-windows-x64-installer.exe
+            dist/obs-face-deface-${{ needs.build.outputs.version }}-windows-x64.zip

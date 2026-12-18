@@ -81,7 +81,9 @@ add_library(face-core-portable STATIC
   src/lookahead-ring.cpp
   src/motion-tripwire.cpp
   src/static-zones.cpp
+  src/ort-runtime.cpp
   src/onnx-scrfd-detector.cpp
+  src/onnx-text-detector.cpp
 )
 target_include_directories(face-core-portable PUBLIC src)
 target_include_directories(face-core-portable SYSTEM PRIVATE "${_ort_include_dir}")
@@ -115,6 +117,10 @@ if(BUILD_TESTING)
   add_executable(test_privacy_core tests/test_privacy_core.cpp)
   target_link_libraries(test_privacy_core PRIVATE face-core-portable)
   add_test(NAME privacy_core COMMAND test_privacy_core)
+
+  add_executable(test_text_detector tests/test_text_detector.cpp)
+  target_link_libraries(test_text_detector PRIVATE face-core-portable)
+  add_test(NAME text_detector COMMAND test_text_detector)
 
   if(WIN32)
     add_executable(detector_smoke tests/detector_smoke.cpp)

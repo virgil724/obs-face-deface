@@ -1,6 +1,7 @@
 #include "face-detector.hpp"
 #include "mediapipe-capi.h"
 #include "onnx-scrfd-detector.hpp"
+#include "onnx-text-detector.hpp"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -311,8 +312,16 @@ bool DetectionWorker::set_scenario_config(const ScenarioWorkerConfig &config)
 					      config.ort_dll_path != prev.ort_dll_path ||
 					      config.scrfd_use_directml != prev.scrfd_use_directml));
 
+		const bool text_needed_now = config.blur_text;
+		const bool text_needed_prev = prev.blur_text;
+		const bool text_changed =
+			(text_needed_now != text_needed_prev) ||
+			(text_needed_now && (config.text_model_path != prev.text_model_path ||
+					     config.ort_dll_path != prev.ort_dll_path ||
+					     config.text_use_directml != prev.text_use_directml));
+
 		structural_change = mode_changed || face_changed || pose_changed || hand_changed || head_seg_changed ||
-				    person_seg_changed || scrfd_changed;
+				    person_seg_changed || scrfd_changed || text_changed;
 		scenario_config_ = config;
 		if (structural_change) {
 			config_changed_ = true;
@@ -406,6 +415,7 @@ void DetectionWorker::run()
 	std::unique_ptr<HandKeepMaskDetector> hand_detector;
 	std::unique_ptr<PrivacySegmenter> segmenter;
 	std::unique_ptr<OnnxScrfdDetector> scrfd_detector;
+	std::unique_ptr<OnnxTextDetector> text_detector;
 
 	std::string loaded_face_model;
 	std::string loaded_pose_model;
@@ -414,6 +424,12 @@ void DetectionWorker::run()
 	std::string loaded_scrfd_model;
 	std::string loaded_scrfd_ort_dll;
 	bool loaded_scrfd_use_dml = true;
+	std::string loaded_text_model;
+	std::string loaded_text_ort_dll;
+	bool loaded_text_use_dml = true;
+	uint64_t text_frame_counter = 0;
+	TextMaskBuffer last_text_mask;
+	std::vector<TextDetectionBox> last_text_boxes;
 	SegmentationMode loaded_seg_mode = SegmentationMode::SelfieLandscape;
 
 	ScenarioWorkerConfig active_cfg{};
@@ -480,6 +496,7 @@ void DetectionWorker::run()
 			const bool need_person_seg = (active_cfg.mode == ScenarioMode::PersonSilhouette);
 			const bool need_seg = need_head_seg || need_person_seg;
 			const bool need_scrfd = (active_cfg.mode == ScenarioMode::OutdoorIrl);
+			const bool need_text = active_cfg.blur_text;
 
 			// Release models not needed by the active scenario mode immediately.
 			if (!need_face) {
@@ -503,6 +520,14 @@ void DetectionWorker::run()
 				loaded_scrfd_model.clear();
 				loaded_scrfd_ort_dll.clear();
 				set_provider_telemetry("", "");
+			}
+			if (!need_text) {
+				text_detector.reset();
+				loaded_text_model.clear();
+				loaded_text_ort_dll.clear();
+				text_frame_counter = 0;
+				last_text_mask.clear();
+				last_text_boxes.clear();
 			}
 
 			bool all_ok = true;
@@ -639,6 +664,40 @@ void DetectionWorker::run()
 				}
 			}
 
+			if (need_text) {
+				const std::string ort_dll = resolve_ort_dll_path(active_cfg.ort_dll_path, dll_path_);
+				if (!text_detector || loaded_text_model != active_cfg.text_model_path ||
+				    loaded_text_ort_dll != ort_dll ||
+				    loaded_text_use_dml != active_cfg.text_use_directml) {
+					text_detector.reset();
+					loaded_text_model.clear();
+					loaded_text_ort_dll.clear();
+					text_frame_counter = 0;
+					last_text_mask.clear();
+					last_text_boxes.clear();
+					if (active_cfg.text_model_path.empty()) {
+						record_err("DBNet text ONNX model file is missing");
+					} else {
+						TextDetectorOptions opts{};
+						opts.use_gpu = active_cfg.text_use_directml;
+						opts.device_id = 0;
+						opts.input_long_side = active_cfg.text_long_side;
+						opts.prob_threshold = active_cfg.text_threshold;
+						opts.mask_padding = active_cfg.text_mask_padding;
+						std::string err;
+						text_detector = OnnxTextDetector::create(
+							ort_dll, active_cfg.text_model_path, opts, err);
+						if (text_detector) {
+							loaded_text_model = active_cfg.text_model_path;
+							loaded_text_ort_dll = ort_dll;
+							loaded_text_use_dml = active_cfg.text_use_directml;
+						} else {
+							record_err(err);
+						}
+					}
+				}
+			}
+
 			models_ready = all_ok;
 			model_error_.store(!all_ok, std::memory_order_release);
 			if (all_ok)
@@ -679,6 +738,9 @@ void DetectionWorker::run()
 
 		if (prev_hands_generation != current.generation) {
 			prev_hands.clear();
+			text_frame_counter = 0;
+			last_text_mask.clear();
+			last_text_boxes.clear();
 			prev_hands_generation = current.generation;
 		}
 
@@ -893,6 +955,39 @@ void DetectionWorker::run()
 				    faces.end());
 			break;
 		}
+		}
+
+		// Optional ONNX DBNet text detector (opt-in; zero overhead when blur_text == false).
+		if (ok && active_cfg.blur_text) {
+			batch.text_enabled = true;
+			if (!text_detector) {
+				ok = false;
+				batch.text_model_ready = false;
+				error = "DBNet text detector not initialized";
+			} else {
+				batch.text_model_ready = true;
+				const int stride = std::max(active_cfg.text_stride, 1);
+				const bool run_text_now =
+					(text_frame_counter % static_cast<uint64_t>(stride) == 0) ||
+					!last_text_mask.valid();
+				text_frame_counter++;
+				if (run_text_now) {
+					text_detector->set_prob_threshold(active_cfg.text_threshold);
+					text_detector->set_mask_padding(active_cfg.text_mask_padding);
+					text_detector->set_input_long_side(active_cfg.text_long_side);
+					TextDetectionResult text_res{};
+					ok = text_detector->detect(current.pixels.data(), current.width, current.height,
+								   text_res, error);
+					if (ok) {
+						last_text_mask = std::move(text_res.mask);
+						last_text_boxes = std::move(text_res.boxes);
+					}
+				}
+				if (ok) {
+					batch.text_mask = last_text_mask;
+					batch.text_boxes = last_text_boxes;
+				}
+			}
 		}
 
 		const auto elapsed = std::chrono::steady_clock::now() - start;

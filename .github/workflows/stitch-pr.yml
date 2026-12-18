@@ -1,0 +1,321 @@
+# Stitch Loop PR pipeline.
+#
+# For every open PR opened by google-labs-stitch[bot]:
+#   1. Sonnet merges main in, reviews, builds/tests and pushes fixes (up to MAX_CLAUDE_COMMITS commits per PR as a loop guard).
+#   2. The repo's own gate (.github/stitch/ci.sh check) must pass on the branch merged with main.
+#   3. Opus does the final review and, if it approves, merges (as claude[bot], so pushes to main
+#      still trigger other workflows).
+#   Anything that fails gets the `needs-human` label and a comment; remove the label and send a
+#   `stitch-sweep` repository_dispatch to retry.
+#
+# Repo-specific parts live in .github/stitch/: ci.sh (setup / check) and build.md (told to Claude).
+#
+# Manual triggers:
+#   gh api repos/OWNER/REPO/dispatches -f event_type=stitch-sweep                       # every open Stitch PR
+#   gh api repos/OWNER/REPO/dispatches -f event_type=stitch-sweep -F 'client_payload[pr]=5'
+#   gh workflow run stitch-pr.yml                                                        # gate only, on main, no Claude
+name: stitch-pr
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  repository_dispatch:
+    types: [stitch-sweep]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  id-token: write
+  actions: read
+  checks: read
+
+concurrency:
+  # Sweeps are idempotent: one runs, the newest waits, older waiting ones are dropped.
+  group: >-
+    ${{ github.event_name == 'repository_dispatch' && 'stitch-sweep'
+      || format('stitch-{0}', github.event.pull_request.number || github.run_id) }}
+  cancel-in-progress: false
+
+env:
+  MAX_CLAUDE_COMMITS: "10"
+  SONNET: claude-sonnet-5-5
+  OPUS: claude-opus-5-5
+
+jobs:
+  gate-main:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Pushes must go through claude-code-action's Claude App token, which triggers
+          # the PR's CI; a GITHUB_TOKEN push would not.
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Gate on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash .github/stitch/ci.sh setup
+          rc=0; bash .github/stitch/ci.sh check || rc=$?
+          cat "$RUNNER_TEMP/stitch-ci.md" >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+
+  plan:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    outputs:
+      prs: ${{ steps.p.outputs.prs }}
+    steps:
+      - id: p
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+          PR_NUM: ${{ github.event.pull_request.number || github.event.client_payload.pr }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_TOKEN" != true ]; then
+            echo "::warning::CLAUDE_CODE_OAUTH_TOKEN is not set; nothing to do"
+            echo 'prs=[]' >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          q='[.[] | select(.state == "OPEN"
+                and (.author.login | test("google-labs-stitch"))
+                and ([.labels[].name] | index("needs-human") | not)) | .number]'
+          if [ -n "$PR_NUM" ]; then
+            prs=$(gh pr view "$PR_NUM" -R "$GITHUB_REPOSITORY" --json number,state,author,labels | jq -c "[.] | $q")
+          else
+            prs=$(gh pr list -R "$GITHUB_REPOSITORY" --state open --limit 100 --json number,state,author,labels | jq -c "$q | sort")
+          fi
+          echo "prs=$prs" | tee -a "$GITHUB_OUTPUT"
+
+  process:
+    needs: plan
+    if: needs.plan.outputs.prs != '' && needs.plan.outputs.prs != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        pr: ${{ fromJSON(needs.plan.outputs.prs) }}
+    concurrency:
+      group: stitch-pr-${{ matrix.pr }}
+      cancel-in-progress: false
+    env:
+      PR: ${{ matrix.pr }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Pushes must go through claude-code-action's Claude App token, which triggers
+          # the PR's CI; a GITHUB_TOKEN push would not.
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Keep the pipeline's own files (PR branches may predate them)
+        id: tools
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/stitch"
+          cp .github/stitch/ci.sh .github/stitch/build.md "$RUNNER_TEMP/stitch/"
+          {
+            echo 'build_md<<STITCH_EOF'
+            cat .github/stitch/build.md
+            echo 'STITCH_EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out the PR and decide what to do
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh label create needs-human --color D93F0B --description "Stitch PR needs a human decision" --force >/dev/null
+          info=$(gh pr view "$PR" --json state,labels,headRefName)
+          if [ "$(jq -r .state <<<"$info")" != OPEN ] || jq -e '[.labels[].name] | index("needs-human")' <<<"$info" >/dev/null; then
+            echo "PR #$PR is closed or already needs a human; skipping"
+            echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          branch=$(jq -r .headRefName <<<"$info")
+          gh pr checkout "$PR"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          last_author=$(git log -1 --format=%an)
+          rounds=$(git log --format=%an origin/main..HEAD | grep -cxF 'claude[bot]' || true)
+          mergeable=UNKNOWN
+          for _ in 1 2 3 4 5 6; do
+            mergeable=$(gh pr view "$PR" --json mergeable --jq .mergeable)
+            [ "$mergeable" != UNKNOWN ] && break; sleep 5
+          done
+          need_fix=false
+          if [ "$last_author" != 'claude[bot]' ] || [ "$mergeable" = CONFLICTING ]; then need_fix=true; fi
+          echo "last_author=$last_author rounds=$rounds mergeable=$mergeable need_fix=$need_fix"
+
+          if [ "$need_fix" = true ] && [ "$rounds" -ge "$MAX_CLAUDE_COMMITS" ]; then
+            gh pr edit "$PR" --add-label needs-human
+            gh pr comment "$PR" --body "Stitch pipeline: Claude has already pushed $rounds commits to this PR and it still needs another fix round. Leaving it for a human."
+            echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          { echo "go=true"; echo "need_fix=$need_fix"; echo "branch=$branch"; } >> "$GITHUB_OUTPUT"
+          bash "$RUNNER_TEMP/stitch/ci.sh" setup
+
+      - name: Sonnet reviews and fixes
+        id: fix
+        if: steps.state.outputs.go == 'true' && steps.state.outputs.need_fix == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          allowed_bots: "google-labs-stitch[bot],claude[bot]"
+          restrict_untrusted_prs: "false"
+          additional_permissions: |
+            workflows: write
+          prompt: |
+            You are working on pull request #${{ matrix.pr }} in ${{ github.repository }}. It was opened by
+            Google Stitch Loop, an AI coding agent, and it will be merged automatically if a final reviewer
+            approves it. The PR branch `${{ steps.state.outputs.branch }}` is already checked out.
+
+            1. Run `git fetch origin main` and `git merge origin/main`. If it conflicts, resolve the conflicts so
+               that both sides' intent survives, and commit the merge.
+            2. Read the PR description (`gh pr view ${{ matrix.pr }}`) and the full diff (`git diff origin/main...HEAD`).
+            3. Build and test as described below. Fix whatever fails.
+            4. Review the change for real problems: bugs, crashes, broken edge cases, security issues, and behavior
+               that contradicts the PR description. Fix the ones you are confident about. Do not refactor, restyle
+               or touch unrelated code. Never edit anything under `.github/` unless the build notes below
+               explicitly ask for it.
+            5. Build and test again after your changes.
+            6. Commit with clear messages and push with a plain `git push`. Never force-push.
+               If nothing needed changing, push nothing.
+
+            End with a short summary of what you changed and why.
+
+            ## How to build and test this repository
+            ${{ steps.tools.outputs.build_md }}
+          claude_args: |
+            --model ${{ env.SONNET }}
+            --max-turns 150
+            --allowedTools "Read,Edit,Write,Glob,Grep,TodoWrite,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git fetch:*),Bash(git merge:*),Bash(git add:*),Bash(git commit:*),Bash(git restore:*),Bash(git push),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(npm:*),Bash(npx:*),Bash(node:*),Bash(pnpm:*),Bash(corepack:*),Bash(python3:*),Bash(python:*),Bash(cmake:*),Bash(ctest:*),Bash(ls:*)"
+
+      - name: Sync with the pushed branch and merge main locally
+        id: sync
+        if: steps.state.outputs.go == 'true'
+        env:
+          BRANCH: ${{ steps.state.outputs.branch }}
+        run: |
+          set -euo pipefail
+          git fetch origin main "$BRANCH"
+          git checkout -q -B "$BRANCH" "origin/$BRANCH"
+          git reset -q --hard "origin/$BRANCH"
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if git merge -q --no-edit origin/main; then
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+          else
+            git merge --abort
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Gate (build, tests, checks)
+        id: ci
+        if: steps.state.outputs.go == 'true' && steps.sync.outputs.conflict == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.sync.outputs.head }}
+        run: |
+          rc=0
+          bash "$RUNNER_TEMP/stitch/ci.sh" setup || rc=$?   # main was merged in locally; deps may have changed
+          [ "$rc" = 0 ] && { bash "$RUNNER_TEMP/stitch/ci.sh" check || rc=$?; }
+          [ -f "$RUNNER_TEMP/stitch-ci.md" ] || echo "### Gate: setup failed (exit $rc)" > "$RUNNER_TEMP/stitch-ci.md"
+          cat "$RUNNER_TEMP/stitch-ci.md" >> "$GITHUB_STEP_SUMMARY"
+          { echo 'summary<<STITCH_EOF'; cat "$RUNNER_TEMP/stitch-ci.md"; echo 'STITCH_EOF'; } >> "$GITHUB_OUTPUT"
+          if [ "$rc" = 0 ]; then echo "result=pass"; else echo "result=fail"; fi >> "$GITHUB_OUTPUT"
+
+      - name: Opus final review and merge
+        id: gate
+        if: steps.ci.outputs.result == 'pass'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          allowed_bots: "google-labs-stitch[bot],claude[bot]"
+          restrict_untrusted_prs: "false"
+          additional_permissions: |
+            workflows: write
+          prompt: |
+            You are the final merge gate for pull request #${{ matrix.pr }} in ${{ github.repository }}. Google
+            Stitch Loop, an AI coding agent, opened it, and another Claude session may have pushed fixes. Nobody
+            else will look at it before it lands on main, so be strict.
+
+            The PR head is ${{ steps.sync.outputs.head }} (branch `origin/${{ steps.state.outputs.branch }}`).
+            The automated gate passed on that head merged with current main:
+
+            ${{ steps.ci.outputs.summary }}
+
+            Read the PR description (`gh pr view ${{ matrix.pr }}`), the full diff
+            (`git diff origin/main...origin/${{ steps.state.outputs.branch }}`) and whatever surrounding code you need.
+
+            Approve only if all of these hold:
+            - The change does what the description says and nothing surprising beyond it.
+            - You find no bug, crash, data loss, security problem or regression you can point to.
+            - New logic that can be tested has tests, or the PR explains why not.
+            - It does not weaken a safety or privacy behavior of the product.
+
+            If you approve, merge with exactly this command and nothing else:
+            `gh pr merge ${{ matrix.pr }} --squash --match-head-commit ${{ steps.sync.outputs.head }}`
+
+            Report approve, whether the merge command succeeded, and the reason. If you did not approve, the
+            reason must list the concrete problems a human should look at, with file:line references.
+          claude_args: |
+            --model ${{ env.OPUS }}
+            --max-turns 80
+            --allowedTools "Read,Glob,Grep,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr merge ${{ matrix.pr }} --squash --match-head-commit ${{ steps.sync.outputs.head }})"
+            --json-schema '{"type":"object","properties":{"approve":{"type":"boolean"},"merged":{"type":"boolean"},"reason":{"type":"string"}},"required":["approve","merged","reason"]}'
+
+      - name: Report
+        if: (success() || failure()) && steps.state.outputs.go == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.state.outputs.branch }}
+          CONFLICT: ${{ steps.sync.outputs.conflict }}
+          CI_RESULT: ${{ steps.ci.outputs.result }}
+          CI_SUMMARY: ${{ steps.ci.outputs.summary }}
+          GATE: ${{ steps.gate.outputs.structured_output }}
+          FIX_LOG: ${{ steps.fix.outputs.execution_file }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          state=$(gh pr view "$PR" --json state --jq .state)
+          # Audit trail: what Sonnet changed and why Opus decided as it did.
+          fix_summary="(no fix round this run)"
+          if [ -n "$FIX_LOG" ] && [ -f "$FIX_LOG" ]; then
+            fix_summary=$(jq -r '[.[] | select(.type == "result")] | last | .result // "(no summary)"' "$FIX_LOG" 2>/dev/null || echo "(unreadable)")
+          fi
+          gate_text="(Opus did not run)"
+          [ -n "$GATE" ] && gate_text=$(jq -r '"approve=\(.approve), merged=\(.merged)\n\n\(.reason)"' <<<"$GATE")
+          printf '**Stitch pipeline run** ([log](%s)), PR is now %s\n\n<details><summary>Sonnet fix round</summary>\n\n%s\n\n</details>\n\n**Opus final review:** %s\n' \
+            "$RUN_URL" "$state" "$fix_summary" "$gate_text" | gh pr comment "$PR" --body-file - || true
+          if [ "$state" = MERGED ]; then
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH" >/dev/null || true
+            # main moved: re-check the other open Stitch PRs against it.
+            gh api "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=stitch-sweep
+            echo "PR #$PR merged"; exit 0
+          fi
+          if [ "$CONFLICT" = true ]; then
+            why="The branch still conflicts with main after the fix round."
+          elif [ "$CI_RESULT" = fail ]; then
+            why=$(printf 'The gate failed.\n\n%s' "$CI_SUMMARY")
+          elif [ -n "$GATE" ]; then
+            why=$(jq -r '"Opus final review: approve=\(.approve), merged=\(.merged)\n\n\(.reason)"' <<<"$GATE")
+          else
+            why="The pipeline stopped before reaching a decision."
+          fi
+          gh pr edit "$PR" --add-label needs-human
+          printf '**Stitch pipeline: needs a human.**\n\n%s\n\n[Run log](%s)\n\nRemove the `needs-human` label and send a `stitch-sweep` dispatch to retry.\n' \
+            "$why" "$RUN_URL" | gh pr comment "$PR" --body-file -

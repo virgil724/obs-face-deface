@@ -48,37 +48,27 @@ jobs:
 
       - name: Setup OBS Studio development files
         id: obs-devel
-        uses: norihiro/obs-studio-devel-action@v3
+        uses: norihiro/obs-studio-devel-action@a590f7b96433360aab4f3d2dbc004d8408583e3d # v3
         with:
           obs: '30.2.3'
           qt: false
 
       - name: Configure CMake (windows-x64 preset)
         shell: pwsh
-        env:
-          OBS_CMAKE_OPTIONS: ${{ steps.obs-devel.outputs.PLUGIN_CMAKE_OPTIONS_PS }}
         run: |
-          $cmakeArgs = @("--preset", "windows-x64")
-          $obsPrefix = $null
-          if ($env:OBS_CMAKE_OPTIONS -match '-DCMAKE_PREFIX_PATH=("[^"]+"|[^\s]+)') {
-            $candidate = $Matches[1].Trim('"')
-            if (Test-Path $candidate) {
-              $obsPrefix = $candidate
-            }
-          }
-          if (-not $obsPrefix -and (Test-Path "obs-build-dependencies/plugin-deps-x64")) {
-            $obsPrefix = (Resolve-Path "obs-build-dependencies/plugin-deps-x64").Path
-          }
-          if ([string]::IsNullOrWhiteSpace($obsPrefix)) {
-            throw "Could not locate OBS development prefix from obs-studio-devel-action output or obs-build-dependencies/plugin-deps-x64."
+          # obs-studio-devel-action's Windows script unpacks the OBS plugin
+          # template into the workspace; its PLUGIN_CMAKE_OPTIONS point here as
+          # an MSYS-style path that pwsh cannot resolve, so use the location directly.
+          $obsPrefix = Join-Path $env:GITHUB_WORKSPACE "obs-build-dependencies/plugin-deps-x64"
+          if (-not (Test-Path $obsPrefix)) {
+            throw "OBS development prefix not found at $obsPrefix (obs-studio-devel-action layout changed?)"
           }
           Write-Host "Using OBS development prefix: $obsPrefix"
           $prefixPath = $obsPrefix
           if (-not [string]::IsNullOrWhiteSpace($env:CMAKE_PREFIX_PATH)) {
             $prefixPath = "$prefixPath;$env:CMAKE_PREFIX_PATH"
           }
-          $cmakeArgs += "-DCMAKE_PREFIX_PATH=$prefixPath"
-          cmake @cmakeArgs
+          cmake --preset windows-x64 "-DCMAKE_PREFIX_PATH=$prefixPath"
 
       - name: Build plugin and unit tests
         shell: pwsh
@@ -111,6 +101,8 @@ jobs:
           Write-Host "All required staged files verified."
 
       - name: Optional Authenticode signing of obs-face-deface.dll
+        # Never expose the signing certificate to pull_request builds.
+        if: github.event_name != 'pull_request'
         shell: pwsh
         env:
           CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
@@ -173,6 +165,8 @@ jobs:
           Write-Host "Created installer: dist/obs-face-deface-$env:VERSION-windows-x64-installer.exe"
 
       - name: Optional Authenticode signing of EXE installer
+        # Never expose the signing certificate to pull_request builds.
+        if: github.event_name != 'pull_request'
         shell: pwsh
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -224,7 +218,7 @@ jobs:
           path: dist
 
       - name: Create or update GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           files: |

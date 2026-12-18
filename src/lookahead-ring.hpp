@@ -305,6 +305,11 @@ struct LookaheadReleaseDecision {
 	uint32_t exact_face_count = 0;
 	// Number of slots in `[t, t + L]` whose detections contributed to `faces`.
 	uint32_t union_frames_used = 0;
+
+	// Dynamic text detection mask & boxes (union of `[t, t + L]` when
+	// `lookahead_union` is enabled, empty when text blur is disabled).
+	TextMaskBuffer text_mask;
+	std::vector<TextDetectionBox> text_boxes;
 };
 
 class LookaheadRing {
@@ -328,6 +333,8 @@ public:
 	// Attaches detection results to the exact buffered frame `frame_id`.
 	// Returns false if `frame_id` is no longer in the ring (late or pre-reset).
 	bool submit_detection(uint64_t frame_id, std::vector<FaceDetection> faces);
+	bool submit_detection(uint64_t frame_id, std::vector<FaceDetection> faces, TextMaskBuffer text_mask,
+			      std::vector<TextDetectionBox> text_boxes = {});
 
 	// True when enough frames are buffered to release the oldest frame `t`
 	// while keeping `effective_delay_frames()` future frames ahead of it.
@@ -363,6 +370,8 @@ private:
 		bool occupied = false;
 		bool has_detection = false;
 		std::vector<FaceDetection> detections;
+		TextMaskBuffer text_mask;
+		std::vector<TextDetectionBox> text_boxes;
 	};
 
 	LookaheadConfig config_{};

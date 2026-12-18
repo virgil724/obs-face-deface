@@ -345,7 +345,11 @@ std::string build_config_json(const LiveConfig &cfg)
 	   << "\"coast_ms\":" << cfg.coast_ms << ","
 	   << "\"coast_damping\":" << fmt_float(cfg.coast_damping, 2) << ","
 	   << "\"motion_tripwire\":" << (cfg.motion_tripwire ? "true" : "false") << ","
-	   << "\"crowd_mode\":" << (cfg.crowd_mode ? "true" : "false") << "}";
+	   << "\"crowd_mode\":" << (cfg.crowd_mode ? "true" : "false") << ","
+	   << "\"blur_text\":" << (cfg.blur_text ? "true" : "false") << ","
+	   << "\"text_threshold\":" << fmt_float(cfg.text_threshold, 2) << ","
+	   << "\"text_mask_padding\":" << fmt_float(cfg.text_mask_padding, 2) << ","
+	   << "\"text_stride\":" << cfg.text_stride << "}";
 	return os.str();
 }
 
@@ -359,12 +363,14 @@ std::string build_status_json(const TelemetrySnapshot &t)
 	   << "\"fail_closed\":" << (t.fail_closed ? "true" : "false") << ","
 	   << "\"motion_trip\":" << (t.motion_trip ? "true" : "false") << ","
 	   << "\"model_err\":" << (t.model_err ? "true" : "false") << ","
+	   << "\"text_model_err\":" << (t.text_model_err ? "true" : "false") << ","
 	   << "\"fps\":" << fmt_float(t.fps, 1) << ","
 	   << "\"provider\":\"" << json_escape(t.active_provider) << "\","
 	   << "\"fallback_reason\":\"" << json_escape(t.fallback_reason) << "\","
 	   << "\"last_error\":\"" << json_escape(t.last_error) << "\","
 	   << "\"inference_ms\":" << fmt_float(t.inference_ms, 2) << ","
 	   << "\"face_count\":" << t.face_count << ","
+	   << "\"text_box_count\":" << t.text_box_count << ","
 	   << "\"delay_ms\":" << fmt_float(t.effective_delay_ms, 1) << ","
 	   << "\"delay_frames\":" << t.effective_delay_frames << ","
 	   << "\"frames_processed\":" << t.frames_processed << ","
@@ -468,6 +474,26 @@ select{width:100%;padding:10px;border-radius:8px;background:#0d1117;color:var(--
   </div>
 </div>
 
+<div class="card">
+  <h2>文字／螢幕遮蔽 / Text Blur (ONNX DBNet)</h2>
+  <div class="ctrl toggle-row">
+    <label for="cBlurText">遮蔽偵測文字 / Blur Detected Text</label>
+    <input id="cBlurText" type="checkbox">
+  </div>
+  <div class="ctrl">
+    <div class="ctrl-head"><span>文字門檻 / Text Threshold</span><span id="lTextThr" class="ctrl-val">0.30</span></div>
+    <input id="cTextThr" type="range" min="0.10" max="0.90" step="0.05" value="0.30">
+  </div>
+  <div class="ctrl">
+    <div class="ctrl-head"><span>文字遮罩擴張 / Text Padding</span><span id="lTextPad" class="ctrl-val">0.25</span></div>
+    <input id="cTextPad" type="range" min="0.00" max="1.00" step="0.05" value="0.25">
+  </div>
+  <div class="ctrl">
+    <div class="ctrl-head"><span>文字推論間隔 / Text Stride</span><span id="lTextStride" class="ctrl-val">2</span></div>
+    <input id="cTextStride" type="range" min="1" max="8" step="1" value="2">
+  </div>
+</div>
+
 <div id="errBox" class="err"></div>
 
 <script>
@@ -514,6 +540,9 @@ function bindControl(id, fn){
     if(id==='cScale') document.getElementById('lScale').textContent = Number(el.value).toFixed(2);
     if(id==='cCoast') document.getElementById('lCoast').textContent = el.value;
     if(id==='cDamp') document.getElementById('lDamp').textContent = Number(el.value).toFixed(2);
+    if(id==='cTextThr') document.getElementById('lTextThr').textContent = Number(el.value).toFixed(2);
+    if(id==='cTextPad') document.getElementById('lTextPad').textContent = Number(el.value).toFixed(2);
+    if(id==='cTextStride') document.getElementById('lTextStride').textContent = el.value;
   });
 }
 
@@ -523,6 +552,10 @@ bindControl('cScale', el => api('/api/config', 'POST', {mask_scale: parseFloat(e
 bindControl('cCoast', el => api('/api/config', 'POST', {coast_ms: parseInt(el.value, 10)}));
 bindControl('cDamp', el => api('/api/config', 'POST', {coast_damping: parseFloat(el.value)}));
 bindControl('cMotion', el => api('/api/config', 'POST', {motion_tripwire: el.checked}));
+bindControl('cBlurText', el => api('/api/config', 'POST', {blur_text: el.checked}));
+bindControl('cTextThr', el => api('/api/config', 'POST', {text_threshold: parseFloat(el.value)}));
+bindControl('cTextPad', el => api('/api/config', 'POST', {text_mask_padding: parseFloat(el.value)}));
+bindControl('cTextStride', el => api('/api/config', 'POST', {text_stride: parseInt(el.value, 10)}));
 
 function showErr(msg){
   const box = document.getElementById('errBox');
@@ -555,6 +588,13 @@ async function poll(){
       document.getElementById('cDamp').value = s.config.coast_damping;
       document.getElementById('lDamp').textContent = Number(s.config.coast_damping).toFixed(2);
       document.getElementById('cMotion').checked = !!s.config.motion_tripwire;
+      document.getElementById('cBlurText').checked = !!s.config.blur_text;
+      document.getElementById('cTextThr').value = s.config.text_threshold;
+      document.getElementById('lTextThr').textContent = Number(s.config.text_threshold).toFixed(2);
+      document.getElementById('cTextPad').value = s.config.text_mask_padding;
+      document.getElementById('lTextPad').textContent = Number(s.config.text_mask_padding).toFixed(2);
+      document.getElementById('cTextStride').value = s.config.text_stride;
+      document.getElementById('lTextStride').textContent = s.config.text_stride;
     }
     showErr(s.last_error || '');
   }catch(e){
@@ -955,6 +995,22 @@ void HttpControlServer::handle_client(intptr_t raw_fd)
 				bool b = false;
 				if (parse_bool_text(v, b))
 					cfg.crowd_mode = b;
+			} else if (k == "blur_text" || k == "blur-text") {
+				bool b = false;
+				if (parse_bool_text(v, b))
+					cfg.blur_text = b;
+			} else if (k == "text_threshold" || k == "text-threshold") {
+				float f = 0.0f;
+				if (parse_float_text(v, f))
+					cfg.text_threshold = f;
+			} else if (k == "text_mask_padding" || k == "text-mask-padding") {
+				float f = 0.0f;
+				if (parse_float_text(v, f))
+					cfg.text_mask_padding = f;
+			} else if (k == "text_stride" || k == "text-stride") {
+				uint32_t u = 0;
+				if (parse_uint_text(v, u))
+					cfg.text_stride = u;
 			}
 		}
 

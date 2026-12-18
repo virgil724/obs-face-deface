@@ -30,6 +30,8 @@ uniform float static_mask_use_alpha;     // StaticZonesUnion: 1.0 reads .a, 0.0 
 uniform float static_mask_threshold;     // StaticZonesUnion: normalized cutoff [0..1].
 uniform float static_mask_invert;        // StaticZonesUnion: 1.0 inverts static_mask_tex polarity.
 uniform float invert_dynamic;            // StaticZonesUnion: 1.0 inverts dynamic mask before unioning static zones.
+uniform texture2d text_mask_tex;         // StaticZonesUnion: optional R8 dynamic DBNet text mask.
+uniform float has_text_mask_tex;         // StaticZonesUnion: 1.0 when text_mask_tex is bound.
 
 // P2 raster mask preparation & stylized silhouette + neon rim glow.
 uniform texture2d raster_mask_tex;       // RasterMaskPrepare: R8 segmentation or hand keep-mask.
@@ -186,7 +188,12 @@ float4 PSStaticZonesUnion(VertData v_in) : TARGET
 		tex_m = (raw >= static_mask_threshold) ? raw : 0.0;
 	}
 
-	float m = max(dyn, max(z, tex_m));
+	float text_m = 0.0;
+	if (has_text_mask_tex > 0.5) {
+		text_m = text_mask_tex.Sample(linear_clamp, v_in.uv).r;
+	}
+
+	float m = max(dyn, max(text_m, max(z, tex_m)));
 	return float4(m, m, m, m);
 }
 

@@ -52,6 +52,15 @@ struct ScenarioWorkerConfig {
 	std::string scrfd_model_path;
 	int scrfd_long_side = 960;
 	bool scrfd_use_directml = true;
+
+	// Optional ONNX DBNet text blur (opt-in, disabled by default).
+	bool blur_text = false;
+	std::string text_model_path;
+	float text_threshold = 0.30f;
+	float text_mask_padding = 0.25f;
+	int text_stride = 2;
+	int text_long_side = 640;
+	bool text_use_directml = true;
 };
 
 class MediaPipeFaceDetector {

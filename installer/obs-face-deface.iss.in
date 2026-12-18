@@ -1,0 +1,117 @@
+﻿; Inno Setup 6 script template for obs-face-deface (Windows x64)
+; Configured by CMake via configure_file(... @ONLY)
+
+[Setup]
+AppId={{8E4C7A92-3F61-4B28-9D15-7C2A6E0F4B81}
+AppName=OBS Face Mask (obs-face-deface)
+AppVersion=@PROJECT_VERSION@
+AppVerName=OBS Face Mask (obs-face-deface) @PROJECT_VERSION@
+AppPublisher=virgil724
+AppPublisherURL=https://github.com/virgil724/obs-face-deface
+AppSupportURL=https://github.com/virgil724/obs-face-deface/issues
+AppUpdatesURL=https://github.com/virgil724/obs-face-deface/releases
+DefaultDirName={commonappdata}\obs-studio\plugins\obs-face-deface
+; OBS 28+ only loads per-user/system plugins from %ProgramData%\obs-studio\plugins\<module>;
+; any other folder (e.g. a portable OBS root) would never be scanned, so the
+; directory is fixed. Portable OBS users should use the ZIP instead.
+DisableDirPage=yes
+UsePreviousAppDir=yes
+DirExistsWarning=no
+DisableProgramGroupPage=yes
+LicenseFile=@ISS_SOURCE_DIR@\LICENSE
+OutputDir=@ISS_OUTPUT_DIR@
+OutputBaseFilename=obs-face-deface-@PROJECT_VERSION@-windows-x64-installer
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+PrivilegesRequired=admin
+Uninstallable=yes
+CreateUninstallRegKey=yes
+UninstallDisplayName=OBS Face Mask (obs-face-deface) @PROJECT_VERSION@
+CloseApplications=yes
+CloseApplicationsFilter=*.dll
+RestartApplications=no
+ShowLanguageDialog=auto
+
+[Languages]
+Name: "en"; MessagesFile: "compiler:Default.isl"
+; Default.isl first so any message newer than the vendored translation still
+; resolves; the project file then overrides a few strings.
+Name: "zh_TW"; MessagesFile: "compiler:Default.isl,@ISS_SOURCE_DIR@\installer\ChineseTraditional.isl,@ISS_SOURCE_DIR@\installer\obs-face-deface.zh_TW.isl"
+
+[CustomMessages]
+en.ObsRunningMessage=OBS Studio (obs64.exe) is currently running. Please close OBS Studio and click Retry to continue, or Cancel to exit setup.
+en.ObsRunningUninstallMessage=OBS Studio (obs64.exe) is currently running. Please close OBS Studio and click Retry to continue uninstalling, or Cancel to exit.
+en.ObsRunningSilentError=OBS Studio (obs64.exe) is currently running. Close OBS Studio before running silent installation.
+en.ObsRunningCancel=Installation cancelled because OBS Studio (obs64.exe) is still running.
+zh_TW.ObsRunningMessage=OBS Studio (obs64.exe) 目前正在執行中。請先關閉 OBS Studio，然後點擊「重試」以繼續，或點擊「取消」離開安裝程式。
+zh_TW.ObsRunningUninstallMessage=OBS Studio (obs64.exe) 目前正在執行中。請先關閉 OBS Studio，然後點擊「重試」以繼續移除，或點擊「取消」離開。
+zh_TW.ObsRunningSilentError=OBS Studio (obs64.exe) 目前正在執行中，請先關閉 OBS Studio 再進行靜默安裝。
+zh_TW.ObsRunningCancel=因為 OBS Studio (obs64.exe) 仍在執行中，已取消安裝。
+
+[Files]
+; Keep obs-face-deface.dll and companion runtime DLLs in the same bin\64bit directory
+; to preserve sibling-DLL resolution in face-deface-filter.cpp and onnx-scrfd-detector.cpp.
+Source: "@ISS_STAGE_BIN@\obs-face-deface.dll"; DestDir: "{app}\bin\64bit"; Flags: ignoreversion
+Source: "@ISS_STAGE_BIN@\libmediapipe.dll"; DestDir: "{app}\bin\64bit"; Flags: ignoreversion
+Source: "@ISS_STAGE_BIN@\onnxruntime.dll"; DestDir: "{app}\bin\64bit"; Flags: ignoreversion
+Source: "@ISS_STAGE_BIN@\DirectML.dll"; DestDir: "{app}\bin\64bit"; Flags: ignoreversion
+; Place locale/, effects/, icons/, models/, and licenses/ directly under data\
+; to preserve obs_module_file() asset resolution.
+Source: "@ISS_STAGE_DATA@\*"; DestDir: "{app}\data"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Code]
+function IsObsRunning(): Boolean;
+var
+  WbemLocator: Variant;
+  WMIService: Variant;
+  Processes: Variant;
+begin
+  Result := False;
+  try
+    WbemLocator := CreateOleObject('WbemScripting.SWbemLocator');
+    WMIService := WbemLocator.ConnectServer('localhost', 'root\CIMV2');
+    Processes := WMIService.ExecQuery('SELECT Name FROM Win32_Process WHERE Name = ''obs64.exe''');
+    Result := (not VarIsNull(Processes)) and (Processes.Count > 0);
+  except
+    Result := False;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  while IsObsRunning() do
+  begin
+    if WizardSilent() then
+    begin
+      Result := CustomMessage('ObsRunningSilentError');
+      Exit;
+    end;
+    if MsgBox(CustomMessage('ObsRunningMessage'), mbError, MB_RETRYCANCEL) = IDCANCEL then
+    begin
+      Result := CustomMessage('ObsRunningCancel');
+      Exit;
+    end;
+  end;
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  while IsObsRunning() do
+  begin
+    if UninstallSilent() then
+    begin
+      Result := False;
+      Exit;
+    end;
+    if MsgBox(CustomMessage('ObsRunningUninstallMessage'), mbError, MB_RETRYCANCEL) = IDCANCEL then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+end;

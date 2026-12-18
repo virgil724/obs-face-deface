@@ -1,7 +1,8 @@
-﻿# Downloads libmediapipe.dll, ONNX Runtime DirectML (Win-x64), DirectML
+# Downloads libmediapipe.dll, ONNX Runtime DirectML (Win-x64), DirectML
 # redistributable DLL, all 6 official MediaPipe models (BlazeFace, Selfie
-# Segmentation, Hand Landmarker, Pose Landmarker), and 2 InsightFace v0.7 SCRFD
-# models (scrfd_2.5g.onnx, scrfd_10g.onnx), all pinned by SHA-256.
+# Segmentation, Hand Landmarker, Pose Landmarker), 2 InsightFace v0.7 SCRFD
+# models (scrfd_2.5g.onnx, scrfd_10g.onnx), and the optional PaddleOCR PP-OCRv4
+# mobile DBNet ONNX text detector (ch_PP-OCRv4_det_infer.onnx), all pinned by SHA-256.
 # Pure PowerShell — Python is not required.
 
 $ErrorActionPreference = "Stop"
@@ -49,6 +50,12 @@ $ScrfdModelBundles = @(
         ModelSha256  = "5838F7FE053675B1C7A08B633DF49E7AF5495CEE0493C7DCF6697200B85B5B91"
     }
 )
+
+$DbNetTextModel = @{
+    Name   = "ch_PP-OCRv4_det_infer.onnx"
+    Url    = "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx"
+    Sha256 = "D2A7720D45A54257208B1E13E36A8479894CB74155A5EFE29462512D42F49DA9"
+}
 
 $Root = Split-Path $PSScriptRoot -Parent
 $MediaPipeDir = Join-Path $Root "external\mediapipe"
@@ -185,3 +192,6 @@ foreach ($m in $ScrfdModelBundles) {
     }
     Write-Host "Done    data\models\$($m.Name)"
 }
+
+# 6. PaddleOCR PP-OCRv4 mobile DBNet text detector (optional, opt-in)
+Get-Verified $DbNetTextModel.Url (Join-Path $ModelDir $DbNetTextModel.Name) $DbNetTextModel.Sha256

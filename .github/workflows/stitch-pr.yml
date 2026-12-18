@@ -314,6 +314,12 @@ jobs:
             gh api "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=stitch-sweep
             echo "PR #$PR merged"; exit 0
           fi
+          # Opus approved but main moved underneath (merge refused): not a human problem, go round again.
+          if [ -n "$GATE" ] && [ "$(jq -r .approve <<<"$GATE")" = true ]; then
+            echo "Approved but not merged (main moved); re-queueing PR #$PR"
+            gh api "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=stitch-sweep -F "client_payload[pr]=$PR"
+            exit 0
+          fi
           if [ "$CONFLICT" = true ]; then
             why="The branch still conflicts with main after the fix round."
           elif [ "$CI_RESULT" = fail ]; then

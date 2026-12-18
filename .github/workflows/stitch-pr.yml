@@ -40,6 +40,7 @@ concurrency:
 
 env:
   MAX_CLAUDE_COMMITS: "10"
+  MAX_REJECTIONS: "2"   # Opus rejections before a human is asked; each earlier one goes back to Sonnet
   SONNET: claude-sonnet-5-5
   OPUS: claude-opus-5-5
 
@@ -161,16 +162,28 @@ jobs:
             mergeable=$(gh pr view "$PR" --json mergeable --jq .mergeable)
             [ "$mergeable" != UNKNOWN ] && break; sleep 5
           done
+          # Pipeline feedback posted after the head commit (an Opus rejection or a failed gate) is a fix
+          # request. Only the pipeline's own comments count: anyone can comment on a public repo.
+          head_date=$(gh pr view "$PR" --json commits --jq '.commits[-1].committedDate')
+          gh pr view "$PR" --json comments | jq -r --arg since "$head_date" '
+            [.comments[] | select(.author.login == "github-actions" and .createdAt > $since
+              and (.body | startswith("**Stitch pipeline: needs a human.**")
+                       or startswith("**Stitch pipeline: sent back to Sonnet.**")))] | last | .body // empty' \
+            > "$RUNNER_TEMP/review-feedback.md"
+          has_feedback=false; [ -s "$RUNNER_TEMP/review-feedback.md" ] && has_feedback=true
           need_fix=false
-          if [ "$last_author" != 'claude[bot]' ] || [ "$mergeable" = CONFLICTING ]; then need_fix=true; fi
-          echo "last_author=$last_author rounds=$rounds mergeable=$mergeable need_fix=$need_fix"
+          if [ "$last_author" != 'claude[bot]' ] || [ "$mergeable" = CONFLICTING ] || [ "$has_feedback" = true ]; then
+            need_fix=true
+          fi
+          echo "last_author=$last_author rounds=$rounds mergeable=$mergeable feedback=$has_feedback need_fix=$need_fix"
 
           if [ "$need_fix" = true ] && [ "$rounds" -ge "$MAX_CLAUDE_COMMITS" ]; then
             gh pr edit "$PR" --add-label needs-human
             gh pr comment "$PR" --body "Stitch pipeline: Claude has already pushed $rounds commits to this PR and it still needs another fix round. Leaving it for a human."
             echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          { echo "go=true"; echo "need_fix=$need_fix"; echo "branch=$branch"; } >> "$GITHUB_OUTPUT"
+          { echo "go=true"; echo "need_fix=$need_fix"; echo "branch=$branch"; echo "has_feedback=$has_feedback"
+            echo 'feedback<<STITCH_EOF'; cat "$RUNNER_TEMP/review-feedback.md"; echo; echo 'STITCH_EOF'; } >> "$GITHUB_OUTPUT"
           bash "$RUNNER_TEMP/stitch/ci.sh" setup
 
       - name: Sonnet reviews and fixes
@@ -201,14 +214,23 @@ jobs:
                Always push the merge with main from step 1 if it created a commit, even when you changed
                nothing else: the repository's CI has to run on the merged code.
 
-            End with a short summary of what you changed and why.
+            End with a short summary of what you changed and why. If there is review feedback below, the summary
+            must go through it point by point: fixed (how), or not fixed (why).
+            ${{ steps.state.outputs.has_feedback == 'true' && format('
+            ## Review feedback you must address
+            The last pipeline run did not merge this PR. Fix every blocking point below in the code, add the tests
+            it asks for, and correct the PR description with `gh pr edit {0} --body-file <file>` where it says the
+            description is wrong. A point that needs the owner''s decision (not code) cannot be fixed by you: say so
+            in your summary and leave it.
+
+            {1}', matrix.pr, steps.state.outputs.feedback) || '' }}
 
             ## How to build and test this repository
             ${{ steps.tools.outputs.build_md }}
           claude_args: |
             --model ${{ env.SONNET }}
             --max-turns 150
-            --allowedTools "Read,Edit,Write,Glob,Grep,TodoWrite,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git fetch:*),Bash(git merge:*),Bash(git add:*),Bash(git commit:*),Bash(git restore:*),Bash(git push),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(npm:*),Bash(npx:*),Bash(node:*),Bash(pnpm:*),Bash(corepack:*),Bash(python3:*),Bash(python:*),Bash(cmake:*),Bash(ctest:*),Bash(ls:*)"
+            --allowedTools "Read,Edit,Write,Glob,Grep,TodoWrite,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git fetch:*),Bash(git merge:*),Bash(git add:*),Bash(git commit:*),Bash(git restore:*),Bash(git push),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh pr edit ${{ matrix.pr }} --body-file:*),Bash(npm:*),Bash(npx:*),Bash(node:*),Bash(pnpm:*),Bash(corepack:*),Bash(python3:*),Bash(python:*),Bash(cmake:*),Bash(ctest:*),Bash(ls:*)"
 
       - name: Keep Sonnet's transcript (the Opus step overwrites the same execution file)
         if: steps.fix.outputs.execution_file != ''
@@ -273,6 +295,10 @@ jobs:
             Read the PR description (`gh pr view ${{ matrix.pr }}`), the full diff
             (`git diff origin/main...origin/${{ steps.state.outputs.branch }}`) and whatever surrounding code you need.
 
+            How this repository is built and tested:
+
+            ${{ steps.tools.outputs.build_md }}
+
             Approve only if all of these hold:
             - The change does what the description says and nothing surprising beyond it.
             - You find no bug, crash, data loss, security problem or regression you can point to.
@@ -283,7 +309,8 @@ jobs:
             `gh pr merge ${{ matrix.pr }} --squash --match-head-commit ${{ steps.sync.outputs.head }}`
 
             Report approve, whether the merge command succeeded, and the reason. If you did not approve, the
-            reason must list the concrete problems a human should look at, with file:line references.
+            reason must list the concrete problems, with file:line references, and say which of them need the
+            owner's decision rather than a code change. It goes back to the fixer first, then to a human.
           claude_args: |
             --model ${{ env.OPUS }}
             --max-turns 80
@@ -323,6 +350,19 @@ jobs:
             echo "Approved but not merged (main moved); re-queueing PR #$PR"
             gh api "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=stitch-sweep -F "client_payload[pr]=$PR"
             exit 0
+          fi
+          # Opus rejected: send it back to Sonnet with the reasons, until MAX_REJECTIONS is reached.
+          if [ -n "$GATE" ]; then
+            prior=$(gh pr view "$PR" --json comments --jq '[.comments[] | select(.author.login == "github-actions"
+              and (.body | test("^\\*\\*Stitch pipeline: (needs a human|sent back to Sonnet)\\.\\*\\*"))
+              and (.body | contains("approve=false")))] | length')
+            if [ $((prior + 1)) -lt "$MAX_REJECTIONS" ]; then
+              why=$(jq -r '"Opus final review: approve=\(.approve), merged=\(.merged)\n\n\(.reason)"' <<<"$GATE")
+              printf '**Stitch pipeline: sent back to Sonnet.**\n\n%s\n\n[Run log](%s)\n' "$why" "$RUN_URL" \
+                | gh pr comment "$PR" --body-file -
+              gh api "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=stitch-sweep -F "client_payload[pr]=$PR"
+              echo "Rejection $((prior + 1)) of $MAX_REJECTIONS: sent back to Sonnet"; exit 0
+            fi
           fi
           if [ "$CONFLICT" = true ]; then
             why="The branch still conflicts with main after the fix round."

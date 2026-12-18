@@ -48,20 +48,34 @@ inline int box_radius_for_sigma(float sigma)
 	return std::max(r, 1);
 }
 
-void box_blur_h_rgba(const uint8_t *src, uint8_t *dst, int w, int h, int radius)
+template <bool UseRecip>
+inline uint8_t div_box_acc(int32_t acc, int half, int diam, uint64_t recip)
 {
-	const int diam = radius * 2 + 1;
+	if constexpr (UseRecip) {
+		return static_cast<uint8_t>((static_cast<uint64_t>(acc + half) * recip) >> 32);
+	} else {
+		return static_cast<uint8_t>((acc + half) / diam);
+	}
+}
+
+template <bool UseRecip>
+void box_blur_h_rgba_impl(const uint8_t *src, uint8_t *dst, int w, int h, int radius, int diam, uint64_t recip)
+{
+	const int half = diam / 2;
+	const size_t stride = static_cast<size_t>(w) * 4;
+	const int init_weight = radius + 1;
+
 	for (int y = 0; y < h; ++y) {
-		const uint8_t *row_in = src + static_cast<size_t>(y) * static_cast<size_t>(w) * 4;
-		uint8_t *row_out = dst + static_cast<size_t>(y) * static_cast<size_t>(w) * 4;
+		const uint8_t *row_in = src + static_cast<size_t>(y) * stride;
+		uint8_t *row_out = dst + static_cast<size_t>(y) * stride;
 
-		int acc_r = 0;
-		int acc_g = 0;
-		int acc_b = 0;
-		int acc_a = 0;
+		int32_t acc_r = static_cast<int32_t>(row_in[0]) * init_weight;
+		int32_t acc_g = static_cast<int32_t>(row_in[1]) * init_weight;
+		int32_t acc_b = static_cast<int32_t>(row_in[2]) * init_weight;
+		int32_t acc_a = static_cast<int32_t>(row_in[3]) * init_weight;
 
-		for (int k = -radius; k <= radius; ++k) {
-			const int sx = std::clamp(k, 0, w - 1);
+		for (int k = 1; k <= radius; ++k) {
+			const int sx = std::min(k, w - 1);
 			const uint8_t *p = row_in + static_cast<size_t>(sx) * 4;
 			acc_r += p[0];
 			acc_g += p[1];
@@ -69,61 +83,133 @@ void box_blur_h_rgba(const uint8_t *src, uint8_t *dst, int w, int h, int radius)
 			acc_a += p[3];
 		}
 
-		for (int x = 0; x < w; ++x) {
-			uint8_t *out = row_out + static_cast<size_t>(x) * 4;
-			out[0] = static_cast<uint8_t>((acc_r + diam / 2) / diam);
-			out[1] = static_cast<uint8_t>((acc_g + diam / 2) / diam);
-			out[2] = static_cast<uint8_t>((acc_b + diam / 2) / diam);
-			out[3] = static_cast<uint8_t>((acc_a + diam / 2) / diam);
+		if (w > diam) {
+			const uint8_t *first_px = row_in;
+			const uint8_t *last_px = row_in + static_cast<size_t>(w - 1) * 4;
 
-			const int left_x = std::clamp(x - radius, 0, w - 1);
-			const int right_x = std::clamp(x + radius + 1, 0, w - 1);
-			const uint8_t *pl = row_in + static_cast<size_t>(left_x) * 4;
-			const uint8_t *pr = row_in + static_cast<size_t>(right_x) * 4;
-			acc_r += static_cast<int>(pr[0]) - static_cast<int>(pl[0]);
-			acc_g += static_cast<int>(pr[1]) - static_cast<int>(pl[1]);
-			acc_b += static_cast<int>(pr[2]) - static_cast<int>(pl[2]);
-			acc_a += static_cast<int>(pr[3]) - static_cast<int>(pl[3]);
+			// Left boundary: x - radius <= 0 (left_x = 0), x + radius + 1 < w.
+			for (int x = 0; x < radius; ++x) {
+				uint8_t *out = row_out + static_cast<size_t>(x) * 4;
+				out[0] = div_box_acc<UseRecip>(acc_r, half, diam, recip);
+				out[1] = div_box_acc<UseRecip>(acc_g, half, diam, recip);
+				out[2] = div_box_acc<UseRecip>(acc_b, half, diam, recip);
+				out[3] = div_box_acc<UseRecip>(acc_a, half, diam, recip);
+
+				const uint8_t *pr = row_in + static_cast<size_t>(x + radius + 1) * 4;
+				acc_r += static_cast<int32_t>(pr[0]) - static_cast<int32_t>(first_px[0]);
+				acc_g += static_cast<int32_t>(pr[1]) - static_cast<int32_t>(first_px[1]);
+				acc_b += static_cast<int32_t>(pr[2]) - static_cast<int32_t>(first_px[2]);
+				acc_a += static_cast<int32_t>(pr[3]) - static_cast<int32_t>(first_px[3]);
+			}
+
+			// Interior: both x - radius and x + radius + 1 are strictly in [0, w - 1].
+			const int interior_end = w - radius - 1;
+			for (int x = radius; x < interior_end; ++x) {
+				uint8_t *out = row_out + static_cast<size_t>(x) * 4;
+				out[0] = div_box_acc<UseRecip>(acc_r, half, diam, recip);
+				out[1] = div_box_acc<UseRecip>(acc_g, half, diam, recip);
+				out[2] = div_box_acc<UseRecip>(acc_b, half, diam, recip);
+				out[3] = div_box_acc<UseRecip>(acc_a, half, diam, recip);
+
+				const uint8_t *pl = row_in + static_cast<size_t>(x - radius) * 4;
+				const uint8_t *pr = row_in + static_cast<size_t>(x + radius + 1) * 4;
+				acc_r += static_cast<int32_t>(pr[0]) - static_cast<int32_t>(pl[0]);
+				acc_g += static_cast<int32_t>(pr[1]) - static_cast<int32_t>(pl[1]);
+				acc_b += static_cast<int32_t>(pr[2]) - static_cast<int32_t>(pl[2]);
+				acc_a += static_cast<int32_t>(pr[3]) - static_cast<int32_t>(pl[3]);
+			}
+
+			// Right boundary: x - radius >= 0, x + radius + 1 >= w (right_x = w - 1).
+			for (int x = interior_end; x < w; ++x) {
+				uint8_t *out = row_out + static_cast<size_t>(x) * 4;
+				out[0] = div_box_acc<UseRecip>(acc_r, half, diam, recip);
+				out[1] = div_box_acc<UseRecip>(acc_g, half, diam, recip);
+				out[2] = div_box_acc<UseRecip>(acc_b, half, diam, recip);
+				out[3] = div_box_acc<UseRecip>(acc_a, half, diam, recip);
+
+				const uint8_t *pl = row_in + static_cast<size_t>(x - radius) * 4;
+				acc_r += static_cast<int32_t>(last_px[0]) - static_cast<int32_t>(pl[0]);
+				acc_g += static_cast<int32_t>(last_px[1]) - static_cast<int32_t>(pl[1]);
+				acc_b += static_cast<int32_t>(last_px[2]) - static_cast<int32_t>(pl[2]);
+				acc_a += static_cast<int32_t>(last_px[3]) - static_cast<int32_t>(pl[3]);
+			}
+		} else {
+			for (int x = 0; x < w; ++x) {
+				uint8_t *out = row_out + static_cast<size_t>(x) * 4;
+				out[0] = div_box_acc<UseRecip>(acc_r, half, diam, recip);
+				out[1] = div_box_acc<UseRecip>(acc_g, half, diam, recip);
+				out[2] = div_box_acc<UseRecip>(acc_b, half, diam, recip);
+				out[3] = div_box_acc<UseRecip>(acc_a, half, diam, recip);
+
+				const int left_x = std::clamp(x - radius, 0, w - 1);
+				const int right_x = std::clamp(x + radius + 1, 0, w - 1);
+				const uint8_t *pl = row_in + static_cast<size_t>(left_x) * 4;
+				const uint8_t *pr = row_in + static_cast<size_t>(right_x) * 4;
+				acc_r += static_cast<int32_t>(pr[0]) - static_cast<int32_t>(pl[0]);
+				acc_g += static_cast<int32_t>(pr[1]) - static_cast<int32_t>(pl[1]);
+				acc_b += static_cast<int32_t>(pr[2]) - static_cast<int32_t>(pl[2]);
+				acc_a += static_cast<int32_t>(pr[3]) - static_cast<int32_t>(pl[3]);
+			}
 		}
 	}
 }
 
-void box_blur_v_rgba(const uint8_t *src, uint8_t *dst, int w, int h, int radius)
+void box_blur_h_rgba(const uint8_t *src, uint8_t *dst, int w, int h, int radius)
 {
 	const int diam = radius * 2 + 1;
+	if (diam < 4096) {
+		const uint64_t recip = ((1ULL << 32) + static_cast<uint64_t>(diam) - 1ULL) / static_cast<uint64_t>(diam);
+		box_blur_h_rgba_impl<true>(src, dst, w, h, radius, diam, recip);
+	} else {
+		box_blur_h_rgba_impl<false>(src, dst, w, h, radius, diam, 0ULL);
+	}
+}
+
+template <bool UseRecip>
+void box_blur_v_rgba_impl(const uint8_t *src, uint8_t *dst, int w, int h, int radius, int diam, uint64_t recip,
+			  int32_t *col_acc)
+{
+	const int half = diam / 2;
 	const size_t stride = static_cast<size_t>(w) * 4;
-	for (int x = 0; x < w; ++x) {
-		const size_t col_off = static_cast<size_t>(x) * 4;
-		int acc_r = 0;
-		int acc_g = 0;
-		int acc_b = 0;
-		int acc_a = 0;
+	const int32_t init_weight = radius + 1;
 
-		for (int k = -radius; k <= radius; ++k) {
-			const int sy = std::clamp(k, 0, h - 1);
-			const uint8_t *p = src + static_cast<size_t>(sy) * stride + col_off;
-			acc_r += p[0];
-			acc_g += p[1];
-			acc_b += p[2];
-			acc_a += p[3];
+	// Seed column accumulators for y = 0 sequentially in row-major order.
+	const uint8_t *row0 = src;
+	for (size_t i = 0; i < stride; ++i) {
+		col_acc[i] = static_cast<int32_t>(row0[i]) * init_weight;
+	}
+	for (int k = 1; k <= radius; ++k) {
+		const int sy = std::min(k, h - 1);
+		const uint8_t *row_k = src + static_cast<size_t>(sy) * stride;
+		for (size_t i = 0; i < stride; ++i) {
+			col_acc[i] += static_cast<int32_t>(row_k[i]);
 		}
+	}
 
-		for (int y = 0; y < h; ++y) {
-			uint8_t *out = dst + static_cast<size_t>(y) * stride + col_off;
-			out[0] = static_cast<uint8_t>((acc_r + diam / 2) / diam);
-			out[1] = static_cast<uint8_t>((acc_g + diam / 2) / diam);
-			out[2] = static_cast<uint8_t>((acc_b + diam / 2) / diam);
-			out[3] = static_cast<uint8_t>((acc_a + diam / 2) / diam);
+	// Row-major vertical pass: contiguous inner loop across w * 4 channel bytes.
+	for (int y = 0; y < h; ++y) {
+		const int top_y = std::clamp(y - radius, 0, h - 1);
+		const int bot_y = std::clamp(y + radius + 1, 0, h - 1);
+		const uint8_t *top_row = src + static_cast<size_t>(top_y) * stride;
+		const uint8_t *bot_row = src + static_cast<size_t>(bot_y) * stride;
+		uint8_t *out_row = dst + static_cast<size_t>(y) * stride;
 
-			const int top_y = std::clamp(y - radius, 0, h - 1);
-			const int bot_y = std::clamp(y + radius + 1, 0, h - 1);
-			const uint8_t *pt = src + static_cast<size_t>(top_y) * stride + col_off;
-			const uint8_t *pb = src + static_cast<size_t>(bot_y) * stride + col_off;
-			acc_r += static_cast<int>(pb[0]) - static_cast<int>(pt[0]);
-			acc_g += static_cast<int>(pb[1]) - static_cast<int>(pt[1]);
-			acc_b += static_cast<int>(pb[2]) - static_cast<int>(pt[2]);
-			acc_a += static_cast<int>(pb[3]) - static_cast<int>(pt[3]);
+		for (size_t i = 0; i < stride; ++i) {
+			const int32_t acc = col_acc[i];
+			out_row[i] = div_box_acc<UseRecip>(acc, half, diam, recip);
+			col_acc[i] = acc + static_cast<int32_t>(bot_row[i]) - static_cast<int32_t>(top_row[i]);
 		}
+	}
+}
+
+void box_blur_v_rgba(const uint8_t *src, uint8_t *dst, int w, int h, int radius, int32_t *col_acc)
+{
+	const int diam = radius * 2 + 1;
+	if (diam < 4096) {
+		const uint64_t recip = ((1ULL << 32) + static_cast<uint64_t>(diam) - 1ULL) / static_cast<uint64_t>(diam);
+		box_blur_v_rgba_impl<true>(src, dst, w, h, radius, diam, recip, col_acc);
+	} else {
+		box_blur_v_rgba_impl<false>(src, dst, w, h, radius, diam, 0ULL, col_acc);
 	}
 }
 
@@ -224,13 +310,16 @@ void FrameMasker::box_blur_3pass_rgba(uint8_t *buf, int w, int h, int radius)
 {
 	if (!buf || w <= 0 || h <= 0 || radius <= 0)
 		return;
-	const size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+	const size_t stride = static_cast<size_t>(w) * 4;
+	const size_t bytes = stride * static_cast<size_t>(h);
 	if (tmp_buf_.size() < bytes)
 		tmp_buf_.resize(bytes);
+	if (col_acc_.size() < stride)
+		col_acc_.resize(stride);
 
 	for (int pass = 0; pass < 3; ++pass) {
 		box_blur_h_rgba(buf, tmp_buf_.data(), w, h, radius);
-		box_blur_v_rgba(tmp_buf_.data(), buf, w, h, radius);
+		box_blur_v_rgba(tmp_buf_.data(), buf, w, h, radius, col_acc_.data());
 	}
 }
 

@@ -202,7 +202,7 @@ jobs:
           claude_args: |
             --model ${{ env.SONNET }}
             --max-turns 150
-            --allowedTools "Read,Edit,Write,Glob,Grep,TodoWrite,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git fetch:*),Bash(git merge:*),Bash(git add:*),Bash(git commit:*),Bash(git restore:*),Bash(git push),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(npm:*),Bash(npx:*),Bash(node:*),Bash(cmake:*),Bash(ctest:*),Bash(ls:*)"
+            --allowedTools "Read,Edit,Write,Glob,Grep,TodoWrite,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git fetch:*),Bash(git merge:*),Bash(git add:*),Bash(git commit:*),Bash(git restore:*),Bash(git push),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(npm:*),Bash(npx:*),Bash(node:*),Bash(pnpm:*),Bash(corepack:*),Bash(python3:*),Bash(python:*),Bash(cmake:*),Bash(ctest:*),Bash(ls:*)"
 
       - name: Sync with the pushed branch and merge main locally
         id: sync

@@ -70,3 +70,50 @@ float compute_profile_risk(const std::array<FaceKeypoint, kBlazeFaceKeypointCoun
 
 	return std::clamp(std::max(eye_risk, ear_risk), 0.0f, 1.0f);
 }
+
+void union_r8_masks(TextMaskBuffer &dst, const TextMaskBuffer &src)
+{
+	if (!src.valid())
+		return;
+	if (!dst.valid()) {
+		dst.width = src.width;
+		dst.height = src.height;
+		const size_t n = static_cast<size_t>(src.width) * static_cast<size_t>(src.height);
+		dst.data.assign(src.data.begin(), src.data.begin() + static_cast<ptrdiff_t>(n));
+		return;
+	}
+
+	const size_t dst_n = static_cast<size_t>(dst.width) * static_cast<size_t>(dst.height);
+	if (dst.width == src.width && dst.height == src.height) {
+		for (size_t i = 0; i < dst_n; ++i) {
+			if (src.data[i] > dst.data[i])
+				dst.data[i] = src.data[i];
+		}
+		return;
+	}
+
+	// Resample `src` onto `dst` with a max over the full src span each dst pixel
+	// covers, so thin text rows/columns are never skipped when src is larger.
+	auto span = [](int i, int src_len, int dst_len, int &lo, int &hi) {
+		lo = std::clamp(static_cast<int>((static_cast<int64_t>(i) * src_len) / dst_len), 0, src_len - 1);
+		hi = static_cast<int>((static_cast<int64_t>(i + 1) * src_len + dst_len - 1) / dst_len);
+		hi = std::clamp(hi, lo + 1, src_len);
+	};
+	for (int y = 0; y < dst.height; ++y) {
+		int sy0 = 0, sy1 = 0;
+		span(y, src.height, dst.height, sy0, sy1);
+		uint8_t *dst_row = dst.data.data() + static_cast<size_t>(y) * static_cast<size_t>(dst.width);
+		for (int x = 0; x < dst.width; ++x) {
+			int sx0 = 0, sx1 = 0;
+			span(x, src.width, dst.width, sx0, sx1);
+			uint8_t v = dst_row[x];
+			for (int sy = sy0; sy < sy1; ++sy) {
+				const uint8_t *src_row =
+					src.data.data() + static_cast<size_t>(sy) * static_cast<size_t>(src.width);
+				for (int sx = sx0; sx < sx1; ++sx)
+					v = std::max(v, src_row[sx]);
+			}
+			dst_row[x] = v;
+		}
+	}
+}

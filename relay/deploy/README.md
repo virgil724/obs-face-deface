@@ -90,7 +90,7 @@ cd obs-face-deface
 `setup-linux-lxc.sh` 會自動完成：
 1. 檢查 `nvidia-smi`、CUDA 12/cuDNN 9 函式庫與 `ffmpeg`/`ffprobe`/`cmake`/`g++`。
 2. 下載並 **SHA-256 驗證** 官方 ONNX Runtime `1.21.1` Linux x64 GPU（解壓至 `external/onnxruntime-linux-gpu/`）。
-3. 下載並 **SHA-256 驗證** InsightFace v0.7 `scrfd_2.5g.onnx` 與 `scrfd_10g.onnx`（解壓至 `data/models/`）。
+3. 下載並 **SHA-256 驗證** InsightFace v0.7 `scrfd_2.5g.onnx` 與 `scrfd_10g.onnx`，以及選用式 PaddleOCR PP-OCRv4 DBNet 文字偵測模型 `ch_PP-OCRv4_det_infer.onnx`（解壓／下載至 `data/models/`）。
 4. 以 `Release` 模式編譯 `deface-relay` 並執行 `ctest` 單元測試。
 5. 將執行檔、所有 `libonnxruntime*.so*`、模型與授權檔集中打包至 `build-relay/dist/`。
 
@@ -166,6 +166,15 @@ docker run --rm --gpus all --network host deface-relay:0.6.0 \
    - **緊急全黑（PANIC BLACKOUT）**：一鍵立刻將整張輸出畫面全黑，現場突發狀況零延遲止血。
    - **滑行秒數（`coast_ms` / `coast_damping`）**：路人被柱子遮擋或快速揮手時延長向量滑行（預設 `1500 ms` / 衰減 `0.25`）。
    - **信心值（`confidence`）**：夜景或遠景路人較多時調低至 `0.30`，誤遮看板時調高至 `0.40~0.45`。
+   - **選用式文字／招牌／螢幕遮蔽（ONNX DBNet，預設關閉）**：
+     啟動 `deface-relay` 時加上 `--text-model /opt/deface-relay/models/ch_PP-OCRv4_det_infer.onnx`（預設仍為關閉、零額外運算負擔）；需要遮蔽車牌、螢幕或招牌文字時，可於手機控制面板勾選「遮蔽偵測文字」，或帶 `--blur-text` 啟動並透過 `--text-threshold`、`--text-mask-padding`、`--text-stride` 或 HTTP API 即時微調：
+     ```bash
+     # 即時開啟文字遮蔽並調整門檻／擴張邊距／推論間隔
+     curl -X POST -H "Authorization: Bearer <TOKEN>" \
+       -H "Content-Type: application/json" \
+       -d '{"blur_text":true,"text_threshold":0.30,"text_mask_padding":0.25,"text_stride":2}' \
+       http://100.64.10.20:8090/api/config
+     ```
    - **API 快捷整合（iOS 捷徑 / Android HTTP Shortcuts）**：
      ```bash
      # 立即開啟緊急全黑

@@ -241,6 +241,27 @@ void sample_bilinear_rgba(const uint8_t *buf, int w, int h, float fx, float fy, 
 	}
 }
 
+float sample_bilinear_r8(const uint8_t *buf, int w, int h, float fx, float fy)
+{
+	fx = std::clamp(fx, 0.0f, static_cast<float>(w - 1));
+	fy = std::clamp(fy, 0.0f, static_cast<float>(h - 1));
+	const int x0 = static_cast<int>(fx);
+	const int y0 = static_cast<int>(fy);
+	const int x1 = std::min(x0 + 1, w - 1);
+	const int y1 = std::min(y0 + 1, h - 1);
+	const float tx = fx - static_cast<float>(x0);
+	const float ty = fy - static_cast<float>(y0);
+
+	const float v00 = static_cast<float>(buf[static_cast<size_t>(y0) * static_cast<size_t>(w) + static_cast<size_t>(x0)]);
+	const float v10 = static_cast<float>(buf[static_cast<size_t>(y0) * static_cast<size_t>(w) + static_cast<size_t>(x1)]);
+	const float v01 = static_cast<float>(buf[static_cast<size_t>(y1) * static_cast<size_t>(w) + static_cast<size_t>(x0)]);
+	const float v11 = static_cast<float>(buf[static_cast<size_t>(y1) * static_cast<size_t>(w) + static_cast<size_t>(x1)]);
+
+	const float top = v00 + (v10 - v00) * tx;
+	const float bot = v01 + (v11 - v01) * tx;
+	return (top + (bot - top) * ty) / 255.0f;
+}
+
 } // namespace
 
 const char *mask_style_name(MaskStyle style)
@@ -679,9 +700,206 @@ void FrameMasker::apply_static_rect(uint8_t *rgba, uint32_t width, uint32_t heig
 	}
 }
 
+void FrameMasker::apply_text_mask(uint8_t *rgba, uint32_t width, uint32_t height, uint32_t stride_bytes,
+				  const TextMaskBuffer &text_mask, const MaskConfig &cfg, float sigma, int block_px)
+{
+	if (!text_mask.valid())
+		return;
+
+	const int mw = text_mask.width;
+	const int mh = text_mask.height;
+	const uint8_t *mdata = text_mask.data.data();
+
+	int mx0 = mw;
+	int my0 = mh;
+	int mx1 = -1;
+	int my1 = -1;
+	for (int y = 0; y < mh; ++y) {
+		const uint8_t *row = mdata + static_cast<size_t>(y) * static_cast<size_t>(mw);
+		for (int x = 0; x < mw; ++x) {
+			if (row[x] != 0) {
+				mx0 = std::min(mx0, x);
+				my0 = std::min(my0, y);
+				mx1 = std::max(mx1, x);
+				my1 = std::max(my1, y);
+			}
+		}
+	}
+	if (mx1 < mx0 || my1 < my0)
+		return;
+
+	const float sx_to_frame = static_cast<float>(width) / static_cast<float>(mw);
+	const float sy_to_frame = static_cast<float>(height) / static_cast<float>(mh);
+	const int rx0 = std::clamp(static_cast<int>(std::floor((static_cast<float>(mx0) - 0.5f) * sx_to_frame)), 0,
+				   static_cast<int>(width));
+	const int ry0 = std::clamp(static_cast<int>(std::floor((static_cast<float>(my0) - 0.5f) * sy_to_frame)), 0,
+				   static_cast<int>(height));
+	const int rx1 = std::clamp(static_cast<int>(std::ceil((static_cast<float>(mx1) + 1.5f) * sx_to_frame)), 0,
+				   static_cast<int>(width));
+	const int ry1 = std::clamp(static_cast<int>(std::ceil((static_cast<float>(my1) + 1.5f) * sy_to_frame)), 0,
+				   static_cast<int>(height));
+	if (rx0 >= rx1 || ry0 >= ry1)
+		return;
+
+	const float fx_scale = static_cast<float>(mw) / static_cast<float>(width);
+	const float fy_scale = static_cast<float>(mh) / static_cast<float>(height);
+
+	switch (cfg.style) {
+	case MaskStyle::Solid: {
+		const float color_a = static_cast<float>(cfg.solid_color.a) / 255.0f;
+		for (int y = ry0; y < ry1; ++y) {
+			uint8_t *row = rgba + static_cast<size_t>(y) * stride_bytes;
+			const float fy = (static_cast<float>(y) + 0.5f) * fy_scale - 0.5f;
+			for (int x = rx0; x < rx1; ++x) {
+				const float fx = (static_cast<float>(x) + 0.5f) * fx_scale - 0.5f;
+				const float alpha = sample_bilinear_r8(mdata, mw, mh, fx, fy) * color_a;
+				if (alpha <= 0.001f)
+					continue;
+				uint8_t *dst = row + static_cast<size_t>(x) * 4;
+				if (alpha >= 0.999f) {
+					dst[0] = cfg.solid_color.r;
+					dst[1] = cfg.solid_color.g;
+					dst[2] = cfg.solid_color.b;
+					dst[3] = 255;
+				} else {
+					dst[0] = blend_u8(dst[0], cfg.solid_color.r, alpha);
+					dst[1] = blend_u8(dst[1], cfg.solid_color.g, alpha);
+					dst[2] = blend_u8(dst[2], cfg.solid_color.b, alpha);
+				}
+			}
+		}
+		break;
+	}
+	case MaskStyle::SolidCore: {
+		const float thresh = clamp_finite(cfg.core_threshold, 0.10f, 0.95f, 0.45f);
+		for (int y = ry0; y < ry1; ++y) {
+			uint8_t *row = rgba + static_cast<size_t>(y) * stride_bytes;
+			const float fy = (static_cast<float>(y) + 0.5f) * fy_scale - 0.5f;
+			for (int x = rx0; x < rx1; ++x) {
+				const float fx = (static_cast<float>(x) + 0.5f) * fx_scale - 0.5f;
+				const float m = sample_bilinear_r8(mdata, mw, mh, fx, fy);
+				if (m <= 0.001f)
+					continue;
+				const float alpha = (m >= thresh) ? 1.0f : smoothstep01(m / thresh);
+				uint8_t *dst = row + static_cast<size_t>(x) * 4;
+				if (alpha >= 0.999f) {
+					dst[0] = cfg.solid_color.r;
+					dst[1] = cfg.solid_color.g;
+					dst[2] = cfg.solid_color.b;
+					dst[3] = 255;
+				} else {
+					dst[0] = blend_u8(dst[0], cfg.solid_color.r, alpha);
+					dst[1] = blend_u8(dst[1], cfg.solid_color.g, alpha);
+					dst[2] = blend_u8(dst[2], cfg.solid_color.b, alpha);
+				}
+			}
+		}
+		break;
+	}
+	case MaskStyle::Pixelate: {
+		const int bpx = std::max(block_px, 2);
+		const int bx_start = (rx0 / bpx) * bpx;
+		const int by_start = (ry0 / bpx) * bpx;
+		for (int by = by_start; by < ry1; by += bpx) {
+			const int by_end = std::min(by + bpx, static_cast<int>(height));
+			for (int bx = bx_start; bx < rx1; bx += bpx) {
+				const int bx_end = std::min(bx + bpx, static_cast<int>(width));
+				int r = 0, g = 0, b = 0, count = 0;
+				for (int y = by; y < by_end; ++y) {
+					const uint8_t *row = rgba + static_cast<size_t>(y) * stride_bytes;
+					for (int x = bx; x < bx_end; ++x) {
+						const uint8_t *p = row + static_cast<size_t>(x) * 4;
+						r += p[0];
+						g += p[1];
+						b += p[2];
+						++count;
+					}
+				}
+				if (count == 0)
+					continue;
+				const uint8_t mr = static_cast<uint8_t>(r / count);
+				const uint8_t mg = static_cast<uint8_t>(g / count);
+				const uint8_t mb = static_cast<uint8_t>(b / count);
+				const int y_lo = std::max(by, ry0);
+				const int y_hi = std::min(by_end, ry1);
+				const int x_lo = std::max(bx, rx0);
+				const int x_hi = std::min(bx_end, rx1);
+				for (int y = y_lo; y < y_hi; ++y) {
+					uint8_t *row = rgba + static_cast<size_t>(y) * stride_bytes;
+					const float fy = (static_cast<float>(y) + 0.5f) * fy_scale - 0.5f;
+					for (int x = x_lo; x < x_hi; ++x) {
+						const float fx = (static_cast<float>(x) + 0.5f) * fx_scale - 0.5f;
+						const float alpha = sample_bilinear_r8(mdata, mw, mh, fx, fy);
+						if (alpha <= 0.001f)
+							continue;
+						uint8_t *dst = row + static_cast<size_t>(x) * 4;
+						if (alpha >= 0.999f) {
+							dst[0] = mr;
+							dst[1] = mg;
+							dst[2] = mb;
+						} else {
+							dst[0] = blend_u8(dst[0], mr, alpha);
+							dst[1] = blend_u8(dst[1], mg, alpha);
+							dst[2] = blend_u8(dst[2], mb, alpha);
+						}
+					}
+				}
+			}
+		}
+		break;
+	}
+	case MaskStyle::Blur:
+	default: {
+		const int pad = std::clamp(static_cast<int>(std::ceil(sigma * 2.0f)), 4, 96);
+		const int x0 = std::max(0, rx0 - pad);
+		const int y0 = std::max(0, ry0 - pad);
+		const int x1 = std::min(static_cast<int>(width), rx1 + pad);
+		const int y1 = std::min(static_cast<int>(height), ry1 + pad);
+
+		int sw = 0, sh = 0, scale = 1;
+		blur_roi_into_scratch(rgba, width, height, stride_bytes, x0, y0, x1, y1, sigma, sw, sh, scale);
+
+		const float inv_scale = 1.0f / static_cast<float>(scale);
+		for (int y = ry0; y < ry1; ++y) {
+			uint8_t *row = rgba + static_cast<size_t>(y) * stride_bytes;
+			const float mfy = (static_cast<float>(y) + 0.5f) * fy_scale - 0.5f;
+			const float fy = (static_cast<float>(y - y0) + 0.5f) * inv_scale - 0.5f;
+			for (int x = rx0; x < rx1; ++x) {
+				const float mfx = (static_cast<float>(x) + 0.5f) * fx_scale - 0.5f;
+				const float alpha = sample_bilinear_r8(mdata, mw, mh, mfx, mfy);
+				if (alpha <= 0.001f)
+					continue;
+				uint8_t blur_px[4];
+				if (scale == 1) {
+					const uint8_t *bp = roi_buf_.data() +
+							    (static_cast<size_t>(y - y0) * static_cast<size_t>(sw) +
+							     static_cast<size_t>(x - x0)) *
+								    4;
+					std::memcpy(blur_px, bp, 4);
+				} else {
+					const float fx = (static_cast<float>(x - x0) + 0.5f) * inv_scale - 0.5f;
+					sample_bilinear_rgba(roi_buf_.data(), sw, sh, fx, fy, blur_px);
+				}
+				uint8_t *dst = row + static_cast<size_t>(x) * 4;
+				if (alpha >= 0.999f) {
+					dst[0] = blur_px[0];
+					dst[1] = blur_px[1];
+					dst[2] = blur_px[2];
+				} else {
+					dst[0] = blend_u8(dst[0], blur_px[0], alpha);
+					dst[1] = blend_u8(dst[1], blur_px[1], alpha);
+					dst[2] = blend_u8(dst[2], blur_px[2], alpha);
+				}
+			}
+		}
+		break;
+	}
+	}
+}
+
 void FrameMasker::apply(uint8_t *rgba, uint32_t width, uint32_t height, uint32_t stride_bytes,
 			const std::vector<TrackedFace> &faces, const MaskConfig &cfg,
-			const StaticZonesConfig *static_zones)
+			const StaticZonesConfig *static_zones, const TextMaskBuffer *text_mask)
 {
 	if (!rgba || width == 0 || height == 0)
 		return;
@@ -722,6 +940,9 @@ void FrameMasker::apply(uint8_t *rgba, uint32_t width, uint32_t height, uint32_t
 		for (const PixelRect &rect : rects)
 			apply_static_rect(rgba, width, height, stride, rect, cfg, sigma, block_px);
 	}
+
+	if (text_mask && text_mask->valid())
+		apply_text_mask(rgba, width, height, stride, *text_mask, cfg, sigma, block_px);
 }
 
 void FrameMasker::apply_cover_all(uint8_t *rgba, uint32_t width, uint32_t height, uint32_t stride_bytes,

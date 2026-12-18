@@ -55,11 +55,12 @@ bool parse_mask_style(std::string_view text, MaskStyle &out);
 
 class FrameMasker {
 public:
-	// Applies face masks and optional static exclusion zones in-place on an
-	// RGBA frame (stride_bytes == 0 implies tightly packed width * 4 bytes).
+	// Applies face masks, optional static exclusion zones, and optional DBNet
+	// text raster mask in-place on an RGBA frame (stride_bytes == 0 implies width * 4).
 	void apply(uint8_t *rgba, uint32_t width, uint32_t height, uint32_t stride_bytes,
 		   const std::vector<TrackedFace> &faces, const MaskConfig &cfg,
-		   const StaticZonesConfig *static_zones = nullptr);
+		   const StaticZonesConfig *static_zones = nullptr,
+		   const TextMaskBuffer *text_mask = nullptr);
 
 	// Covers the entire frame (panic blackout or fail-closed protection).
 	// Solid fill and 4x-downsampled fast blur both run in < 1 ms at 1080p.
@@ -81,6 +82,8 @@ private:
 
 	void apply_static_rect(uint8_t *rgba, uint32_t width, uint32_t height, uint32_t stride_bytes,
 			       const PixelRect &rect, const MaskConfig &cfg, float sigma, int block_px);
+	void apply_text_mask(uint8_t *rgba, uint32_t width, uint32_t height, uint32_t stride_bytes,
+			     const TextMaskBuffer &text_mask, const MaskConfig &cfg, float sigma, int block_px);
 
 	void box_blur_3pass_rgba(uint8_t *buf, int w, int h, int radius);
 

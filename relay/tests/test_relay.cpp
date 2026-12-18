@@ -527,6 +527,12 @@ void test_http_control()
 		CHECK(r_index.status == 200);
 		CHECK(r_index.body.find("deface-relay") != std::string::npos);
 		CHECK(r_index.body.find("PANIC BLACKOUT") != std::string::npos);
+		CHECK(r_index.body.find("user-scalable=no") == std::string::npos);
+		CHECK(r_index.body.find("maximum-scale=1") == std::string::npos);
+		CHECK(r_index.body.find("degradeBanner") != std::string::npos);
+		CHECK(r_index.body.find("authCard") != std::string::npos);
+		CHECK(r_index.body.find("cStrength") != std::string::npos);
+		CHECK(r_index.body.find("cHold") != std::string::npos);
 
 		// GET /api/status
 		const auto r_status = send_http_request(port, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -560,6 +566,7 @@ void test_http_control()
 		// POST /api/config JSON hot-update
 		const std::string c_body =
 			"{\"confidence\":0.55,\"mask_type\":\"pixelate\",\"mask_scale\":1.35,"
+			"\"strength\":1.75,\"hold_ms\":850,"
 			"\"coast_ms\":2200,\"coast_damping\":0.40,\"motion_tripwire\":true}";
 		const auto r_cfg = send_http_request(
 			port, "POST /api/config HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
@@ -570,6 +577,8 @@ void test_http_control()
 		CHECK(std::fabs(live.confidence - 0.55f) < 0.01f);
 		CHECK(live.mask_type == relay::MaskStyle::Pixelate);
 		CHECK(std::fabs(live.mask_scale - 1.35f) < 0.01f);
+		CHECK(std::fabs(live.strength - 1.75f) < 0.01f);
+		CHECK(live.hold_ms == 850);
 		CHECK(live.coast_ms == 2200);
 		CHECK(std::fabs(live.coast_damping - 0.40f) < 0.01f);
 		CHECK(live.motion_tripwire);
@@ -607,14 +616,29 @@ void test_http_control()
 		const uint16_t port = server.bound_port();
 		CHECK(port > 0);
 
-		// Unauthorized without token
+		// Static HTML shell is served on GET / and GET /index.html without a token
+		// so the browser can render the inline token prompt.
+		const auto r_shell = send_http_request(port, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(r_shell.status == 200);
+		CHECK(r_shell.body.find("authCard") != std::string::npos);
+		const auto r_shell_idx = send_http_request(port, "GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(r_shell_idx.status == 200);
+
+		// All /api/* endpoints strictly enforce HTTP 401 without a valid token.
 		CHECK(send_http_request(port, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n").status == 401);
-		CHECK(send_http_request(port, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").status == 401);
 		CHECK(send_http_request(
 			      port,
 			      "POST /api/panic?enabled=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\nContent-Length: 0\r\n\r\n")
 			      .status == 401);
 		CHECK(!pipe.is_panic());
+		const std::string unauth_cfg = "{\"strength\":2.5,\"hold_ms\":1200}";
+		CHECK(send_http_request(
+			      port, "POST /api/config HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+				    "Content-Length: " +
+					    std::to_string(unauth_cfg.size()) + "\r\n\r\n" + unauth_cfg)
+			      .status == 401);
+		CHECK(std::fabs(pipe.live_config().strength - 1.0f) < 0.01f);
+		CHECK(pipe.live_config().hold_ms == 500);
 
 		// Authorized via Authorization: Bearer
 		const auto ok_bearer = send_http_request(

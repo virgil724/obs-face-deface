@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <thread>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -16,12 +18,10 @@
 #include <windows.h>
 #else
 #include <cerrno>
-#include <chrono>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
 #endif
 
@@ -799,6 +799,58 @@ bool probe_stream(const FfmpegConfig &cfg, StreamProbeResult &out, std::string &
 		return false;
 	}
 	return true;
+}
+
+bool probe_stream_with_retry(const FfmpegConfig &cfg, StreamProbeResult &out, std::string &error,
+			     const ProbeRetryOptions &retry_opts, ProbeFn probe_fn, SleepFn sleep_fn,
+			     uint32_t *attempts_used)
+{
+	if (!probe_fn)
+		probe_fn = probe_stream;
+
+	const uint32_t max_attempts = std::max<uint32_t>(1u, retry_opts.max_attempts);
+	const uint32_t max_backoff = retry_opts.max_backoff_ms;
+	uint32_t backoff_ms = max_backoff > 0 ? std::min(retry_opts.initial_backoff_ms, max_backoff)
+					      : retry_opts.initial_backoff_ms;
+
+	for (uint32_t attempt = 1; attempt <= max_attempts; ++attempt) {
+		out = StreamProbeResult{};
+		std::string attempt_err;
+		if (probe_fn(cfg, out, attempt_err) && out.width > 0 && out.height > 0) {
+			if (attempts_used)
+				*attempts_used = attempt;
+			error.clear();
+			return true;
+		}
+		error = attempt_err.empty() ? "ffprobe returned invalid stream geometry" : attempt_err;
+		if (attempts_used)
+			*attempts_used = attempt;
+
+		if (attempt < max_attempts) {
+			if (sleep_fn) {
+				if (!sleep_fn(backoff_ms)) {
+					error = "ffprobe cancelled";
+					return false;
+				}
+			} else if (backoff_ms > 0) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+			}
+			if (max_backoff > 0) {
+				const uint64_t next_ms = static_cast<uint64_t>(backoff_ms) * 2ull;
+				backoff_ms = static_cast<uint32_t>(std::min<uint64_t>(next_ms, max_backoff));
+			} else {
+				backoff_ms = 0;
+			}
+		}
+	}
+	return false;
+}
+
+bool probe_stream_with_retry(const FfmpegConfig &cfg, StreamProbeResult &out, std::string &error,
+			     const ProbeRetryOptions &retry_opts, SleepFn sleep_fn, uint32_t *attempts_used)
+{
+	return probe_stream_with_retry(cfg, out, error, retry_opts, ProbeFn(probe_stream), std::move(sleep_fn),
+				       attempts_used);
 }
 
 struct FfmpegRunner::Impl {

@@ -364,6 +364,11 @@ std::string build_status_json(const TelemetrySnapshot &t)
 	   << "\"motion_trip\":" << (t.motion_trip ? "true" : "false") << ","
 	   << "\"model_err\":" << (t.model_err ? "true" : "false") << ","
 	   << "\"text_model_err\":" << (t.text_model_err ? "true" : "false") << ","
+	   << "\"stream_state\":\"" << json_escape(t.stream_state_label) << "\","
+	   << "\"reconnecting\":" << (t.reconnecting ? "true" : "false") << ","
+	   << "\"reconnect_attempts\":" << t.reconnect_attempts << ","
+	   << "\"next_retry_ms\":" << t.next_retry_ms << ","
+	   << "\"stream_error\":\"" << json_escape(t.stream_error) << "\","
 	   << "\"fps\":" << fmt_float(t.fps, 1) << ","
 	   << "\"provider\":\"" << json_escape(t.active_provider) << "\","
 	   << "\"fallback_reason\":\"" << json_escape(t.fallback_reason) << "\","
@@ -398,8 +403,11 @@ h1{font-size:1.15rem;font-weight:700;letter-spacing:.02em;}
 .badge{padding:6px 12px;border-radius:999px;font-weight:700;font-size:.82rem;text-transform:uppercase;background:#30363d;white-space:nowrap;}
 .badge.SAFE{background:var(--safe);color:#fff;}
 .badge.PANIC{background:var(--danger);color:#fff;animation:pulse 1s infinite;}
+.badge.RECONNECTING,.badge.WAITING{background:var(--accent);color:#fff;animation:pulse 1.4s infinite;}
 .badge.FAIL_CLOSED,.badge.MOTION_TRIP,.badge.MODEL_ERR,.badge.AUTH{background:var(--warn);color:#111;}
 @keyframes pulse{0%,100%{opacity:1;}50%{opacity:.65;}}
+.stream-banner{margin-bottom:12px;padding:10px 12px;border-radius:10px;background:#13233a;border:1px solid var(--accent);font-size:.84rem;display:none;line-height:1.4;}
+.stream-banner strong{color:#79c0ff;}
 .panic-btn{position:relative;overflow:hidden;width:100%;padding:22px 16px;margin-bottom:14px;border:2px solid #f85149;border-radius:14px;background:#3d1214;color:#fff;font-size:1.25rem;font-weight:800;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px;transition:transform .08s,background .15s;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:manipulation;}
 .panic-btn:active{transform:scale(.99);}
 .panic-btn.active{background:var(--danger);border-color:#ff7b72;box-shadow:0 0 24px rgba(218,54,51,.55);}
@@ -447,6 +455,8 @@ details.adv-card[open] summary::after{transform:rotate(90deg);}
   <div><h1>deface-relay</h1><div class="sub">IRL 隱私中繼防火牆 / Privacy Relay</div></div>
   <div id="badge" class="badge">CONNECTING</div>
 </header>
+
+<div id="streamBanner" class="stream-banner"></div>
 
 <section id="authCard" class="auth-card" aria-live="polite">
   <h2>需要存取權杖 / Access Token Required</h2>
@@ -901,6 +911,21 @@ function syncControl(id, value){
   }
 }
 
+function updateStreamBanner(s){
+  const el = document.getElementById('streamBanner');
+  if(!s || !s.reconnecting){ el.style.display='none'; return; }
+  const isWaiting = s.stream_state === 'waiting';
+  const title = isWaiting ? '等待訊號輸入 / Waiting for ingest' : '串流斷線重連中 / Reconnecting stream';
+  const attempt = s.reconnect_attempts ? (' (#' + s.reconnect_attempts + (s.next_retry_ms ? ', ' + (s.next_retry_ms/1000).toFixed(1) + 's' : '') + ')') : '';
+  const detail = s.stream_error ? (' — ' + s.stream_error) : '';
+  el.textContent = '';
+  const strong = document.createElement('strong');
+  strong.textContent = title + attempt;
+  el.appendChild(strong);
+  el.appendChild(document.createTextNode(' · 控制面板與緊急全黑仍保持有效 / Controls & Panic remain active' + detail));
+  el.style.display = 'block';
+}
+
 async function poll(){
   if(pollInFlight || authRequired) return;
   pollInFlight = true;
@@ -915,6 +940,7 @@ async function poll(){
       b.className = 'badge ' + s.status;
       updatePanicUI(s.panic);
     }
+    updateStreamBanner(s);
     document.getElementById('vFps').textContent = Number(s.fps).toFixed(1);
     document.getElementById('vProv').textContent = s.provider || 'None';
     document.getElementById('vInf').textContent = Number(s.inference_ms).toFixed(1) + 'ms';
@@ -938,6 +964,7 @@ async function poll(){
     }
     showServerErr(s.last_error || '');
   }catch(e){
+    document.getElementById('streamBanner').style.display = 'none';
     if(e.status !== 401){
       const b = document.getElementById('badge');
       b.textContent = 'OFFLINE';

@@ -342,6 +342,197 @@ void test_frame_masker()
 		const double std_after = region_red_stddev(frame_blur, W, 16, 16, W - 16, H - 16);
 		CHECK(std_after < 15.0);
 	}
+
+	// 1g. Bit-exact equivalence between optimized 3-pass box blur and naive reference
+	// across standard, boundary (w == diam +/- 1), narrow/short, and edge-clamped ROIs.
+	{
+		auto ref_box_radius_for_sigma = [](float sigma) -> int {
+			if (sigma <= 0.5f)
+				return 1;
+			const float ideal_w = std::sqrt(4.0f * sigma * sigma + 1.0f);
+			int r = static_cast<int>(std::floor((ideal_w - 1.0f) * 0.5f + 0.5f));
+			return std::max(r, 1);
+		};
+
+		auto ref_box_blur_3pass_rgba = [](std::vector<uint8_t> &buf, int w, int h, int radius) {
+			const int diam = radius * 2 + 1;
+			const size_t stride = static_cast<size_t>(w) * 4u;
+			std::vector<uint8_t> tmp(buf.size());
+
+			for (int pass = 0; pass < 3; ++pass) {
+				// Reference horizontal pass
+				for (int y = 0; y < h; ++y) {
+					const uint8_t *row_in = buf.data() + static_cast<size_t>(y) * stride;
+					uint8_t *row_out = tmp.data() + static_cast<size_t>(y) * stride;
+					int acc[4] = {0, 0, 0, 0};
+					for (int k = -radius; k <= radius; ++k) {
+						const int sx = std::clamp(k, 0, w - 1);
+						const uint8_t *p = row_in + static_cast<size_t>(sx) * 4u;
+						for (int c = 0; c < 4; ++c)
+							acc[c] += p[c];
+					}
+					for (int x = 0; x < w; ++x) {
+						uint8_t *out = row_out + static_cast<size_t>(x) * 4u;
+						for (int c = 0; c < 4; ++c)
+							out[c] = static_cast<uint8_t>((acc[c] + diam / 2) / diam);
+						const int lx = std::clamp(x - radius, 0, w - 1);
+						const int rx = std::clamp(x + radius + 1, 0, w - 1);
+						const uint8_t *pl = row_in + static_cast<size_t>(lx) * 4u;
+						const uint8_t *pr = row_in + static_cast<size_t>(rx) * 4u;
+						for (int c = 0; c < 4; ++c)
+							acc[c] += static_cast<int>(pr[c]) - static_cast<int>(pl[c]);
+					}
+				}
+				// Reference vertical pass
+				for (int x = 0; x < w; ++x) {
+					const size_t col_off = static_cast<size_t>(x) * 4u;
+					int acc[4] = {0, 0, 0, 0};
+					for (int k = -radius; k <= radius; ++k) {
+						const int sy = std::clamp(k, 0, h - 1);
+						const uint8_t *p = tmp.data() + static_cast<size_t>(sy) * stride + col_off;
+						for (int c = 0; c < 4; ++c)
+							acc[c] += p[c];
+					}
+					for (int y = 0; y < h; ++y) {
+						uint8_t *out = buf.data() + static_cast<size_t>(y) * stride + col_off;
+						for (int c = 0; c < 4; ++c)
+							out[c] = static_cast<uint8_t>((acc[c] + diam / 2) / diam);
+						const int ty = std::clamp(y - radius, 0, h - 1);
+						const int by = std::clamp(y + radius + 1, 0, h - 1);
+						const uint8_t *pt = tmp.data() + static_cast<size_t>(ty) * stride + col_off;
+						const uint8_t *pb = tmp.data() + static_cast<size_t>(by) * stride + col_off;
+						for (int c = 0; c < 4; ++c)
+							acc[c] += static_cast<int>(pb[c]) - static_cast<int>(pt[c]);
+					}
+				}
+			}
+		};
+
+		auto make_noise_frame = [](uint32_t w, uint32_t h, uint32_t seed) {
+			std::vector<uint8_t> buf(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+			uint32_t s = seed;
+			for (size_t i = 0; i < buf.size(); i += 4) {
+				s = s * 1664525u + 1013904223u;
+				buf[i + 0] = static_cast<uint8_t>((s >> 24) & 0xFFu);
+				s = s * 1664525u + 1013904223u;
+				buf[i + 1] = static_cast<uint8_t>((s >> 24) & 0xFFu);
+				s = s * 1664525u + 1013904223u;
+				buf[i + 2] = static_cast<uint8_t>((s >> 24) & 0xFFu);
+				buf[i + 3] = 255;
+			}
+			return buf;
+		};
+
+		struct BlurCase {
+			uint32_t w;
+			uint32_t h;
+			float strength;
+		};
+		// All cases keep sigma < 14.0f (scale == 1) so box_blur_3pass_rgba runs directly at 1:1.
+		const BlurCase cases[] = {
+			// Standard dimensions (w > diam, h > diam)
+			{128, 96, 1.0f},  // sigma = 2.56, radius = 2, diam = 5
+			{160, 120, 2.0f}, // sigma = 6.40, radius = 6, diam = 13
+			{200, 150, 3.0f}, // sigma = 12.0, radius = 12, diam = 25
+			// Boundary around diam = 5 (sigma = 2.0, radius = 2)
+			{4, 4, 0.5f},
+			{5, 5, 0.5f},
+			{6, 6, 0.5f},
+			// Boundary around diam = 13 (w = 300 -> sigma = 6.0 with strength = 1.0 -> radius = 6)
+			{12, 12, 0.5f},
+			{13, 13, 0.5f},
+			{14, 14, 0.5f},
+			// Narrow and short ROIs (w <= diam or h <= diam)
+			{1, 1, 1.0f},
+			{1, 25, 1.0f},
+			{25, 1, 1.0f},
+			{2, 3, 1.0f},
+			{3, 2, 1.0f},
+			{3, 40, 1.0f},
+			{40, 3, 1.0f},
+		};
+
+		StaticZonesConfig full_zone;
+		full_zone.set_zone(0, StaticZone{true, 0.0f, 0.0f, 1.0f, 1.0f});
+
+		uint32_t seed = 0xC0FFEEu;
+		for (const BlurCase &tc : cases) {
+			auto actual = make_noise_frame(tc.w, tc.h, seed++);
+			auto expected = actual;
+
+			relay::MaskConfig cfg{};
+			cfg.style = relay::MaskStyle::Blur;
+			cfg.strength = tc.strength;
+			cfg.adaptive_floor = false;
+
+			masker.apply(actual.data(), tc.w, tc.h, 0, {}, cfg, &full_zone);
+
+			const float sigma = std::max(2.0f, blur_sigma_pixels(tc.w, tc.strength));
+			const int radius = ref_box_radius_for_sigma(sigma);
+			ref_box_blur_3pass_rgba(expected, static_cast<int>(tc.w), static_cast<int>(tc.h), radius);
+
+			CHECK(actual == expected);
+		}
+
+		// Edge-clamped partial static zones touching each border of a larger frame.
+		const uint32_t fw = 96;
+		const uint32_t fh = 72;
+		const StaticZone edge_zones[] = {
+			{true, 0.0f, 0.0f, 0.15f, 0.15f},   // top-left corner
+			{true, 0.85f, 0.85f, 0.15f, 0.15f}, // bottom-right corner
+			{true, 0.0f, 0.40f, 1.0f, 0.05f},   // thin full-width horizontal strip
+			{true, 0.45f, 0.0f, 0.05f, 1.0f},   // thin full-height vertical strip
+		};
+		for (const StaticZone &ez : edge_zones) {
+			auto actual = make_noise_frame(fw, fh, seed++);
+			auto expected = actual;
+
+			StaticZonesConfig zones;
+			zones.set_zone(0, ez);
+
+			relay::MaskConfig cfg{};
+			cfg.style = relay::MaskStyle::Blur;
+			cfg.strength = 2.0f; // sigma = 3.84 < 14.0 -> scale == 1
+			cfg.adaptive_floor = false;
+
+			masker.apply(actual.data(), fw, fh, 0, {}, cfg, &zones);
+
+			const float sigma = std::max(2.0f, blur_sigma_pixels(fw, cfg.strength));
+			const int radius = ref_box_radius_for_sigma(sigma);
+			const int pad = std::clamp(static_cast<int>(std::ceil(sigma * 2.0f)), 4, 96);
+			const auto rects = zones.active_pixel_rects(fw, fh);
+			for (const PixelRect &rect : rects) {
+				const int rx0 = static_cast<int>(std::min(rect.x, fw));
+				const int ry0 = static_cast<int>(std::min(rect.y, fh));
+				const int rx1 = static_cast<int>(std::min(rect.x + rect.w, fw));
+				const int ry1 = static_cast<int>(std::min(rect.y + rect.h, fh));
+				const int x0 = std::max(0, rx0 - pad);
+				const int y0 = std::max(0, ry0 - pad);
+				const int x1 = std::min(static_cast<int>(fw), rx1 + pad);
+				const int y1 = std::min(static_cast<int>(fh), ry1 + pad);
+				const int rw = x1 - x0;
+				const int rh = y1 - y0;
+				std::vector<uint8_t> roi(static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u);
+				for (int y = 0; y < rh; ++y) {
+					std::memcpy(roi.data() + static_cast<size_t>(y) * static_cast<size_t>(rw) * 4u,
+						    expected.data() + (static_cast<size_t>(y0 + y) * fw + static_cast<size_t>(x0)) * 4u,
+						    static_cast<size_t>(rw) * 4u);
+				}
+				ref_box_blur_3pass_rgba(roi, rw, rh, radius);
+				for (int y = ry0; y < ry1; ++y) {
+					for (int x = rx0; x < rx1; ++x) {
+						const uint8_t *bp = roi.data() + (static_cast<size_t>(y - y0) * static_cast<size_t>(rw) +
+										  static_cast<size_t>(x - x0)) * 4u;
+						uint8_t *dst = expected.data() + (static_cast<size_t>(y) * fw + static_cast<size_t>(x)) * 4u;
+						dst[0] = bp[0];
+						dst[1] = bp[1];
+						dst[2] = bp[2];
+					}
+				}
+			}
+			CHECK(actual == expected);
+		}
+	}
 }
 
 // =========================================================================

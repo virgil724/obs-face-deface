@@ -81,7 +81,9 @@ add_library(face-core-portable STATIC
   src/lookahead-ring.cpp
   src/motion-tripwire.cpp
   src/static-zones.cpp
+  src/ort-runtime.cpp
   src/onnx-scrfd-detector.cpp
+  src/onnx-text-detector.cpp
 )
 target_include_directories(face-core-portable PUBLIC src)
 target_include_directories(face-core-portable SYSTEM PRIVATE "${_ort_include_dir}")
@@ -115,6 +117,10 @@ if(BUILD_TESTING)
   add_executable(test_privacy_core tests/test_privacy_core.cpp)
   target_link_libraries(test_privacy_core PRIVATE face-core-portable)
   add_test(NAME privacy_core COMMAND test_privacy_core)
+
+  add_executable(test_text_detector tests/test_text_detector.cpp)
+  target_link_libraries(test_text_detector PRIVATE face-core-portable)
+  add_test(NAME text_detector COMMAND test_text_detector)
 
   if(WIN32)
     add_executable(detector_smoke tests/detector_smoke.cpp)
@@ -156,9 +162,52 @@ if(NOT BUILD_PLUGIN)
 endif()
 
 set(OBS_STUDIO_DIR "${CMAKE_SOURCE_DIR}/external/obs-studio" CACHE PATH "OBS Studio source tree, built for libobs")
-set(OBS_LIBRARY "${OBS_STUDIO_DIR}/build/libobs/Release/obs.lib" CACHE FILEPATH "obs.lib")
-if(NOT EXISTS "${OBS_LIBRARY}")
-  message(FATAL_ERROR "obs.lib not found at ${OBS_LIBRARY}. Set OBS_LIBRARY or OBS_STUDIO_DIR.")
+set(OBS_LIBRARY "" CACHE FILEPATH "Path to obs.lib (optional; auto-discovered from OBS_STUDIO_DIR or libobs package)")
+set(OBS_INCLUDE_DIR "" CACHE PATH "Directory containing OBS headers such as obs-module.h (optional)")
+
+set(_obs_link_target "")
+set(_obs_include_dirs "")
+
+if(OBS_LIBRARY AND EXISTS "${OBS_LIBRARY}")
+  set(_obs_link_target "${OBS_LIBRARY}")
+  if(OBS_INCLUDE_DIR AND EXISTS "${OBS_INCLUDE_DIR}")
+    list(APPEND _obs_include_dirs "${OBS_INCLUDE_DIR}")
+  elseif(EXISTS "${OBS_STUDIO_DIR}/libobs")
+    list(APPEND _obs_include_dirs "${OBS_STUDIO_DIR}/libobs" "${OBS_STUDIO_DIR}/build/config")
+  else()
+    message(FATAL_ERROR "OBS_LIBRARY is set to ${OBS_LIBRARY}, but OBS headers were not found. Set OBS_INCLUDE_DIR or OBS_STUDIO_DIR.")
+  endif()
+elseif(EXISTS "${OBS_STUDIO_DIR}/build/libobs/Release/obs.lib")
+  set(_obs_link_target "${OBS_STUDIO_DIR}/build/libobs/Release/obs.lib")
+  list(APPEND _obs_include_dirs
+    "${OBS_STUDIO_DIR}/libobs"
+    "${OBS_STUDIO_DIR}/build/config"
+  )
+else()
+  find_package(libobs CONFIG QUIET PATH_SUFFIXES cmake/libobs lib/cmake/libobs cmake)
+  if(TARGET OBS::libobs)
+    set(_obs_link_target OBS::libobs)
+  else()
+    find_path(_obs_found_include
+      NAMES obs-module.h
+      PATH_SUFFIXES include include/obs libobs
+    )
+    find_library(_obs_found_lib
+      NAMES obs
+      PATH_SUFFIXES lib lib/64bit bin/64bit libobs/Release build/libobs/Release
+    )
+    if(_obs_found_include AND _obs_found_lib)
+      set(_obs_link_target "${_obs_found_lib}")
+      list(APPEND _obs_include_dirs "${_obs_found_include}")
+    endif()
+  endif()
+endif()
+
+if(NOT _obs_link_target)
+  message(FATAL_ERROR
+    "obs.lib / libobs not found. Provide a prebuilt OBS development package via CMAKE_PREFIX_PATH, "
+    "set OBS_LIBRARY and OBS_INCLUDE_DIR, or build libobs under OBS_STUDIO_DIR (${OBS_STUDIO_DIR}/build/libobs/Release/obs.lib)."
+  )
 endif()
 
 add_library(${PROJECT_NAME} MODULE
@@ -167,11 +216,10 @@ add_library(${PROJECT_NAME} MODULE
   src/safety-monitor.cpp
   src/mask-geometry.hpp
 )
-target_include_directories(${PROJECT_NAME} PRIVATE
-  "${OBS_STUDIO_DIR}/libobs"
-  "${OBS_STUDIO_DIR}/build/config"
-)
-target_link_libraries(${PROJECT_NAME} PRIVATE face-core "${OBS_LIBRARY}")
+if(_obs_include_dirs)
+  target_include_directories(${PROJECT_NAME} PRIVATE ${_obs_include_dirs})
+endif()
+target_link_libraries(${PROJECT_NAME} PRIVATE face-core ${_obs_link_target})
 target_compile_definitions(${PROJECT_NAME} PRIVATE PLUGIN_VERSION="${PROJECT_VERSION}")
 
 # Same layout as an OBS install, ready to copy.
@@ -214,3 +262,16 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
   ${EXTRA_STAGE_COMMANDS}
   VERBATIM
 )
+
+# Configure Inno Setup script template for Windows EXE installer packaging.
+if(EXISTS "${CMAKE_SOURCE_DIR}/installer/obs-face-deface.iss.in")
+  file(TO_NATIVE_PATH "${CMAKE_SOURCE_DIR}" ISS_SOURCE_DIR)
+  file(TO_NATIVE_PATH "${CMAKE_BINARY_DIR}/installer" ISS_OUTPUT_DIR)
+  file(TO_NATIVE_PATH "${STAGE_BIN}" ISS_STAGE_BIN)
+  file(TO_NATIVE_PATH "${STAGE_DATA}" ISS_STAGE_DATA)
+  configure_file(
+    "${CMAKE_SOURCE_DIR}/installer/obs-face-deface.iss.in"
+    "${CMAKE_BINARY_DIR}/obs-face-deface.iss"
+    @ONLY
+  )
+endif()

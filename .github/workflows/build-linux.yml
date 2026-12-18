@@ -1,0 +1,76 @@
+name: build-linux
+
+# Builds the portable core and deface-relay on Linux and runs every ctest
+# target. The relay ships on Linux (LXC / container), so pull requests need
+# this coverage; relay-image.yml only builds the image on push to main.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Linux x64 Build & Test (relay + core)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Reuse the deploy script's pinned ONNX Runtime release so CI and
+      # relay/deploy/setup-linux-lxc.sh cannot drift apart.
+      - name: Read pinned ONNX Runtime version
+        id: ort
+        run: |
+          script=relay/deploy/setup-linux-lxc.sh
+          version="$(sed -n 's/^ORT_VERSION="\(.*\)"$/\1/p' "$script")"
+          sha="$(sed -n 's/^ORT_SHA256="\(.*\)"$/\1/p' "$script")"
+          if [ -z "$version" ] || [ -z "$sha" ]; then
+            echo "Could not read ORT_VERSION / ORT_SHA256 from $script" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache ONNX Runtime headers
+        id: ort-cache
+        uses: actions/cache@v4
+        with:
+          path: external/onnxruntime-linux-gpu/include
+          key: ort-headers-linux-${{ steps.ort.outputs.version }}-${{ steps.ort.outputs.sha256 }}
+
+      # Only the C API headers are needed: the runtime library is dlopen()ed.
+      - name: Fetch and SHA-256 verify ONNX Runtime headers
+        if: steps.ort-cache.outputs.cache-hit != 'true'
+        env:
+          ORT_VERSION: ${{ steps.ort.outputs.version }}
+          ORT_SHA256: ${{ steps.ort.outputs.sha256 }}
+        run: |
+          archive="onnxruntime-linux-x64-gpu-${ORT_VERSION}.tgz"
+          curl -fL --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/${archive}"
+          echo "${ORT_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p external/onnxruntime-linux-gpu
+          tar -xzf "$RUNNER_TEMP/$archive" --strip-components=1 \
+            -C external/onnxruntime-linux-gpu --wildcards '*/include/*'
+          rm -f "$RUNNER_TEMP/$archive"
+          test -f external/onnxruntime-linux-gpu/include/onnxruntime_c_api.h
+
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build-linux \
+            -DBUILD_PLUGIN=OFF \
+            -DBUILD_RELAY=ON \
+            -DBUILD_TESTING=ON \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build-linux -j"$(nproc)"
+
+      - name: Run unit tests (ctest)
+        run: ctest --test-dir build-linux --output-on-failure

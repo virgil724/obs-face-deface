@@ -58,6 +58,12 @@ SCRFD_10G_BUNDLE_SHA256="80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb2821
 SCRFD_10G_ZIP_ENTRY="det_10g.onnx"
 SCRFD_10G_MODEL_SHA256="5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91"
 
+# Optional PaddleOCR PP-OCRv4 mobile DBNet text detector (pinned by SHA-256,
+# matching scripts/setup-deps.ps1)
+DBNET_TEXT_NAME="ch_PP-OCRv4_det_infer.onnx"
+DBNET_TEXT_URL="https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx"
+DBNET_TEXT_SHA256="d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9"
+
 TMP_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$TMP_DIR"
@@ -266,6 +272,7 @@ build_and_stage() {
   cp -a "$ORT_DIR"/lib/libonnxruntime*.so* "$DIST_DIR/lib/"
   install -m 0644 "$MODEL_DIR/$SCRFD_25G_NAME" "$DIST_DIR/models/$SCRFD_25G_NAME"
   install -m 0644 "$MODEL_DIR/$SCRFD_10G_NAME" "$DIST_DIR/models/$SCRFD_10G_NAME"
+  install -m 0644 "$MODEL_DIR/$DBNET_TEXT_NAME" "$DIST_DIR/models/$DBNET_TEXT_NAME"
 
   [[ -f "$REPO_ROOT/LICENSE" ]] && install -m 0644 "$REPO_ROOT/LICENSE" "$DIST_DIR/licenses/LICENSE"
   [[ -f "$REPO_ROOT/THIRD_PARTY_NOTICES.md" ]] && install -m 0644 "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$DIST_DIR/licenses/THIRD_PARTY_NOTICES.md"
@@ -296,6 +303,8 @@ main() {
   install_scrfd_model \
     "$SCRFD_10G_NAME" "$SCRFD_10G_BUNDLE" "$SCRFD_10G_URL" \
     "$SCRFD_10G_BUNDLE_SHA256" "$SCRFD_10G_ZIP_ENTRY" "$SCRFD_10G_MODEL_SHA256"
+  mkdir -p "$MODEL_DIR"
+  download_verified "$DBNET_TEXT_URL" "$MODEL_DIR/$DBNET_TEXT_NAME" "$DBNET_TEXT_SHA256"
 
   if (( DEPS_ONLY == 1 )); then
     log "Dependencies fetched and SHA-256 verified (--deps-only)."

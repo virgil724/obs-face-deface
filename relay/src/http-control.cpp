@@ -345,7 +345,11 @@ std::string build_config_json(const LiveConfig &cfg)
 	   << "\"coast_ms\":" << cfg.coast_ms << ","
 	   << "\"coast_damping\":" << fmt_float(cfg.coast_damping, 2) << ","
 	   << "\"motion_tripwire\":" << (cfg.motion_tripwire ? "true" : "false") << ","
-	   << "\"crowd_mode\":" << (cfg.crowd_mode ? "true" : "false") << "}";
+	   << "\"crowd_mode\":" << (cfg.crowd_mode ? "true" : "false") << ","
+	   << "\"blur_text\":" << (cfg.blur_text ? "true" : "false") << ","
+	   << "\"text_threshold\":" << fmt_float(cfg.text_threshold, 2) << ","
+	   << "\"text_mask_padding\":" << fmt_float(cfg.text_mask_padding, 2) << ","
+	   << "\"text_stride\":" << cfg.text_stride << "}";
 	return os.str();
 }
 
@@ -359,12 +363,14 @@ std::string build_status_json(const TelemetrySnapshot &t)
 	   << "\"fail_closed\":" << (t.fail_closed ? "true" : "false") << ","
 	   << "\"motion_trip\":" << (t.motion_trip ? "true" : "false") << ","
 	   << "\"model_err\":" << (t.model_err ? "true" : "false") << ","
+	   << "\"text_model_err\":" << (t.text_model_err ? "true" : "false") << ","
 	   << "\"fps\":" << fmt_float(t.fps, 1) << ","
 	   << "\"provider\":\"" << json_escape(t.active_provider) << "\","
 	   << "\"fallback_reason\":\"" << json_escape(t.fallback_reason) << "\","
 	   << "\"last_error\":\"" << json_escape(t.last_error) << "\","
 	   << "\"inference_ms\":" << fmt_float(t.inference_ms, 2) << ","
 	   << "\"face_count\":" << t.face_count << ","
+	   << "\"text_box_count\":" << t.text_box_count << ","
 	   << "\"delay_ms\":" << fmt_float(t.effective_delay_ms, 1) << ","
 	   << "\"delay_frames\":" << t.effective_delay_frames << ","
 	   << "\"frames_processed\":" << t.frames_processed << ","
@@ -502,6 +508,26 @@ details.adv-card[open] summary::after{transform:rotate(90deg);}
   <div class="ctrl toggle-row">
     <label for="cMotion">劇烈晃動自動全黑 / Motion Tripwire</label>
     <input id="cMotion" type="checkbox">
+  </div>
+</div>
+
+<div class="card">
+  <h2>文字／螢幕遮蔽 / Text Blur (ONNX DBNet)</h2>
+  <div class="ctrl toggle-row">
+    <label for="cBlurText">遮蔽偵測文字 / Blur Detected Text</label>
+    <input id="cBlurText" type="checkbox">
+  </div>
+  <div class="ctrl">
+    <div class="ctrl-head"><span>文字門檻 / Text Threshold</span><span id="lTextThr" class="ctrl-val">0.30</span></div>
+    <input id="cTextThr" type="range" min="0.10" max="0.90" step="0.05" value="0.30">
+  </div>
+  <div class="ctrl">
+    <div class="ctrl-head"><span>文字遮罩擴張 / Text Padding</span><span id="lTextPad" class="ctrl-val">0.25</span></div>
+    <input id="cTextPad" type="range" min="0.00" max="1.00" step="0.05" value="0.25">
+  </div>
+  <div class="ctrl">
+    <div class="ctrl-head"><span>文字推論間隔 / Text Stride</span><span id="lTextStride" class="ctrl-val">2</span></div>
+    <input id="cTextStride" type="range" min="1" max="8" step="1" value="2">
   </div>
 </div>
 
@@ -784,6 +810,9 @@ function updateControlLabel(id, val){
   if(id==='cScale') document.getElementById('lScale').textContent = Number(val).toFixed(2);
   if(id==='cCoast') document.getElementById('lCoast').textContent = String(val);
   if(id==='cDamp') document.getElementById('lDamp').textContent = Number(val).toFixed(2);
+  if(id==='cTextThr') document.getElementById('lTextThr').textContent = Number(val).toFixed(2);
+  if(id==='cTextPad') document.getElementById('lTextPad').textContent = Number(val).toFixed(2);
+  if(id==='cTextStride') document.getElementById('lTextStride').textContent = String(val);
   if(id==='cStrength') document.getElementById('lStrength').textContent = Number(val).toFixed(2);
   if(id==='cHold') document.getElementById('lHold').textContent = String(val);
 }
@@ -822,6 +851,10 @@ bindControl('cScale', el => api('/api/config', 'POST', {mask_scale: parseFloat(e
 bindControl('cCoast', el => api('/api/config', 'POST', {coast_ms: parseInt(el.value, 10)}));
 bindControl('cDamp', el => api('/api/config', 'POST', {coast_damping: parseFloat(el.value)}));
 bindControl('cMotion', el => api('/api/config', 'POST', {motion_tripwire: el.checked}));
+bindControl('cBlurText', el => api('/api/config', 'POST', {blur_text: el.checked}));
+bindControl('cTextThr', el => api('/api/config', 'POST', {text_threshold: parseFloat(el.value)}));
+bindControl('cTextPad', el => api('/api/config', 'POST', {text_mask_padding: parseFloat(el.value)}));
+bindControl('cTextStride', el => api('/api/config', 'POST', {text_stride: parseInt(el.value, 10)}));
 bindControl('cStrength', el => api('/api/config', 'POST', {strength: parseFloat(el.value)}));
 bindControl('cHold', el => api('/api/config', 'POST', {hold_ms: parseInt(el.value, 10)}));
 
@@ -893,6 +926,10 @@ async function poll(){
       syncControl('cCoast', s.config.coast_ms);
       syncControl('cDamp', s.config.coast_damping);
       syncControl('cMotion', s.config.motion_tripwire);
+      syncControl('cBlurText', s.config.blur_text);
+      syncControl('cTextThr', s.config.text_threshold);
+      syncControl('cTextPad', s.config.text_mask_padding);
+      syncControl('cTextStride', s.config.text_stride);
       syncControl('cStrength', s.config.strength);
       syncControl('cHold', s.config.hold_ms);
     }
@@ -1304,6 +1341,22 @@ void HttpControlServer::handle_client(intptr_t raw_fd)
 				bool b = false;
 				if (parse_bool_text(v, b))
 					cfg.crowd_mode = b;
+			} else if (k == "blur_text" || k == "blur-text") {
+				bool b = false;
+				if (parse_bool_text(v, b))
+					cfg.blur_text = b;
+			} else if (k == "text_threshold" || k == "text-threshold") {
+				float f = 0.0f;
+				if (parse_float_text(v, f))
+					cfg.text_threshold = f;
+			} else if (k == "text_mask_padding" || k == "text-mask-padding") {
+				float f = 0.0f;
+				if (parse_float_text(v, f))
+					cfg.text_mask_padding = f;
+			} else if (k == "text_stride" || k == "text-stride") {
+				uint32_t u = 0;
+				if (parse_uint_text(v, u))
+					cfg.text_stride = u;
 			}
 		}
 

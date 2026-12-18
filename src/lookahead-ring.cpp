@@ -72,6 +72,8 @@ void LookaheadRing::clear()
 		s.occupied = false;
 		s.has_detection = false;
 		s.detections.clear();
+		s.text_mask.clear();
+		s.text_boxes.clear();
 	}
 	head_ = 0;
 	tail_ = 0;
@@ -98,6 +100,8 @@ LookaheadPushResult LookaheadRing::push_frame(uint64_t capture_ns)
 		oldest.occupied = false;
 		oldest.has_detection = false;
 		oldest.detections.clear();
+		oldest.text_mask.clear();
+		oldest.text_boxes.clear();
 		head_ = (head_ + 1) % slot_count_;
 		--count_;
 		out.evicted = true;
@@ -110,6 +114,8 @@ LookaheadPushResult LookaheadRing::push_frame(uint64_t capture_ns)
 	slot.occupied = true;
 	slot.has_detection = false;
 	slot.detections.clear();
+	slot.text_mask.clear();
+	slot.text_boxes.clear();
 
 	tail_ = (tail_ + 1) % slot_count_;
 	++count_;
@@ -120,6 +126,12 @@ LookaheadPushResult LookaheadRing::push_frame(uint64_t capture_ns)
 }
 
 bool LookaheadRing::submit_detection(uint64_t frame_id, std::vector<FaceDetection> faces)
+{
+	return submit_detection(frame_id, std::move(faces), TextMaskBuffer{}, {});
+}
+
+bool LookaheadRing::submit_detection(uint64_t frame_id, std::vector<FaceDetection> faces, TextMaskBuffer text_mask,
+				     std::vector<TextDetectionBox> text_boxes)
 {
 	if (frame_id == 0 || frame_id < min_valid_frame_id_ || frame_id >= next_frame_id_ || count_ == 0 ||
 	    slot_count_ == 0) {
@@ -132,6 +144,8 @@ bool LookaheadRing::submit_detection(uint64_t frame_id, std::vector<FaceDetectio
 		SlotEntry &slot = slots_[idx];
 		if (slot.occupied && slot.frame_id == frame_id) {
 			slot.detections = std::move(faces);
+			slot.text_mask = std::move(text_mask);
+			slot.text_boxes = std::move(text_boxes);
 			slot.has_detection = true;
 			if (frame_id >= last_completed_frame_id_) {
 				last_completed_frame_id_ = frame_id;
@@ -183,6 +197,9 @@ LookaheadReleaseDecision LookaheadRing::pop_release()
 		out.faces = oldest.detections;
 		out.exact_face_count = static_cast<uint32_t>(oldest.detections.size());
 		out.union_frames_used = 1;
+		if (oldest.text_mask.valid())
+			union_r8_masks(out.text_mask, oldest.text_mask);
+		out.text_boxes = oldest.text_boxes;
 	}
 
 	bool has_future_detection = false;
@@ -193,9 +210,13 @@ LookaheadReleaseDecision LookaheadRing::pop_release()
 			has_future_detection = true;
 			if (config_.lookahead_union) {
 				// Union detections from buffered future frames (t + 1 .. t + L) that
-				// already completed inference so emerging or fast-moving faces are
-				// pre-covered before reaching frame `t`.
+				// already completed inference so emerging or fast-moving faces and text
+				// are pre-covered before reaching frame `t`.
 				out.faces.insert(out.faces.end(), future.detections.begin(), future.detections.end());
+				if (future.text_mask.valid())
+					union_r8_masks(out.text_mask, future.text_mask);
+				out.text_boxes.insert(out.text_boxes.end(), future.text_boxes.begin(),
+						      future.text_boxes.end());
 				++out.union_frames_used;
 			}
 		}
@@ -228,6 +249,8 @@ LookaheadReleaseDecision LookaheadRing::pop_release()
 	oldest.occupied = false;
 	oldest.has_detection = false;
 	oldest.detections.clear();
+	oldest.text_mask.clear();
+	oldest.text_boxes.clear();
 	head_ = (head_ + 1) % slot_count_;
 	--count_;
 

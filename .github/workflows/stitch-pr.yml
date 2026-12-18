@@ -170,6 +170,7 @@ jobs:
           bash "$RUNNER_TEMP/stitch/ci.sh" setup
 
       - name: Sonnet reviews and fixes
+        id: fix
         if: steps.state.outputs.go == 'true' && steps.state.outputs.need_fix == 'true'
         uses: anthropics/claude-code-action@v1
         with:
@@ -286,10 +287,20 @@ jobs:
           CI_RESULT: ${{ steps.ci.outputs.result }}
           CI_SUMMARY: ${{ steps.ci.outputs.summary }}
           GATE: ${{ steps.gate.outputs.structured_output }}
+          FIX_LOG: ${{ steps.fix.outputs.execution_file }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           state=$(gh pr view "$PR" --json state --jq .state)
+          # Audit trail: what Sonnet changed and why Opus decided as it did.
+          fix_summary="(no fix round this run)"
+          if [ -n "$FIX_LOG" ] && [ -f "$FIX_LOG" ]; then
+            fix_summary=$(jq -r '[.[] | select(.type == "result")] | last | .result // "(no summary)"' "$FIX_LOG" 2>/dev/null || echo "(unreadable)")
+          fi
+          gate_text="(Opus did not run)"
+          [ -n "$GATE" ] && gate_text=$(jq -r '"approve=\(.approve), merged=\(.merged)\n\n\(.reason)"' <<<"$GATE")
+          printf '**Stitch pipeline run** ([log](%s)), PR is now %s\n\n<details><summary>Sonnet fix round</summary>\n\n%s\n\n</details>\n\n**Opus final review:** %s\n' \
+            "$RUN_URL" "$state" "$fix_summary" "$gate_text" | gh pr comment "$PR" --body-file - || true
           if [ "$state" = MERGED ]; then
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH" >/dev/null || true
             # main moved: re-check the other open Stitch PRs against it.

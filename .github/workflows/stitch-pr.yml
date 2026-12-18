@@ -206,6 +206,12 @@ jobs:
             --max-turns 150
             --allowedTools "Read,Edit,Write,Glob,Grep,TodoWrite,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git fetch:*),Bash(git merge:*),Bash(git add:*),Bash(git commit:*),Bash(git restore:*),Bash(git push),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(npm:*),Bash(npx:*),Bash(node:*),Bash(pnpm:*),Bash(corepack:*),Bash(python3:*),Bash(python:*),Bash(cmake:*),Bash(ctest:*),Bash(ls:*)"
 
+      - name: Keep Sonnet's transcript (the Opus step overwrites the same execution file)
+        if: steps.fix.outputs.execution_file != ''
+        env:
+          FIX_LOG: ${{ steps.fix.outputs.execution_file }}
+        run: cp "$FIX_LOG" "$RUNNER_TEMP/sonnet-execution.json" || true
+
       - name: Sync with the pushed branch and merge main locally
         id: sync
         if: steps.state.outputs.go == 'true'
@@ -289,15 +295,14 @@ jobs:
           CI_RESULT: ${{ steps.ci.outputs.result }}
           CI_SUMMARY: ${{ steps.ci.outputs.summary }}
           GATE: ${{ steps.gate.outputs.structured_output }}
-          FIX_LOG: ${{ steps.fix.outputs.execution_file }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           state=$(gh pr view "$PR" --json state --jq .state)
           # Audit trail: what Sonnet changed and why Opus decided as it did.
           fix_summary="(no fix round this run)"
-          if [ -n "$FIX_LOG" ] && [ -f "$FIX_LOG" ]; then
-            fix_summary=$(jq -r '[.[] | select(.type == "result")] | last | .result // "(no summary)"' "$FIX_LOG" 2>/dev/null || echo "(unreadable)")
+          if [ -f "$RUNNER_TEMP/sonnet-execution.json" ]; then
+            fix_summary=$(jq -r '[.[] | select(.type == "result")] | last | .result // "(no summary)"' "$RUNNER_TEMP/sonnet-execution.json" 2>/dev/null || echo "(unreadable)")
           fi
           gate_text="(Opus did not run)"
           [ -n "$GATE" ] && gate_text=$(jq -r '"approve=\(.approve), merged=\(.merged)\n\n\(.reason)"' <<<"$GATE")

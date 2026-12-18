@@ -2274,7 +2274,12 @@ void filter_render(void *data, gs_effect_t *)
 		std::vector<TextDetectionBox> held_boxes;
 		const uint64_t text_ts =
 			(!bypass && f->last_release_dec.ready) ? f->last_release_dec.capture_ns : now_ns;
-		f->text_hold.resolve(text_ts, f->active_settings.hold_ms, active_text_mask, held_boxes);
+		const float fps = current_video_fps();
+		const uint32_t text_hold_ms = std::max(
+			f->active_settings.hold_ms,
+			text_mask_min_hold_ms(static_cast<uint32_t>(std::max(f->active_settings.text_stride, 1)),
+					      fps > 0.0f ? 1000.0f / fps : 33.3f, f->last_inference_ms));
+		f->text_hold.resolve(text_ts, text_hold_ms, active_text_mask, held_boxes);
 		if (!bypass && f->last_release_dec.ready && !f->last_release_dec.fail_closed &&
 		    f->last_release_dec.text_mask.valid()) {
 			if (active_text_mask.valid())

@@ -923,6 +923,101 @@ void test_text_blur_integration()
 		pipe.stop();
 	}
 
+	// 5e. Turning blur_text off and straight back on after a failed text model load
+	//     must still report MODEL_ERR (the worker may never observe the OFF state).
+	{
+		auto mock_face = [](const uint8_t *, int, int, std::vector<FaceDetection> &, std::string &) -> bool {
+			return true;
+		};
+		relay::PipelineConfig pcfg{};
+		pcfg.nominal_fps = 30.0f;
+		pcfg.target_delay_ms = 0;
+		pcfg.text_model_path = ""; // missing!
+		pcfg.initial_live.blur_text = true;
+		pcfg.initial_live.panic_color = {0, 0, 0, 255};
+
+		relay::RelayPipeline pipe(pcfg, mock_face, "Mock");
+		CHECK(!pipe.start()); // text model error
+
+		auto live = pipe.live_config();
+		live.blur_text = false;
+		pipe.update_live_config(live);
+		live.blur_text = true;
+		pipe.update_live_config(live);
+		CHECK(pipe.wait_for_idle(1000));
+
+		auto in = make_solid_frame(W, H, 150, 150, 150);
+		std::vector<uint8_t> out(in.size(), 0);
+		CHECK(pipe.process_frame(in.data(), out.data(), W, H, 0));
+		CHECK(pipe.wait_for_idle(1000));
+		CHECK(pipe.process_frame(in.data(), out.data(), W, H, 1ULL * kStepNs));
+		const auto snap = pipe.snapshot_telemetry();
+		CHECK(snap.text_model_err);
+		CHECK(snap.status_label == "MODEL_ERR");
+		CHECK(pixel_equals(out, W, 10, 10, 0, 0, 0));
+
+		pipe.stop();
+	}
+
+	// 5f. A resolution change must not reuse the previous source's text mask on a
+	//     stride-skipped frame.
+	{
+		constexpr uint32_t W2 = 192;
+		constexpr uint32_t H2 = 144;
+		std::atomic<int> text_calls{0};
+		auto mock_face = [](const uint8_t *, int, int, std::vector<FaceDetection> &, std::string &) -> bool {
+			return true;
+		};
+		auto mock_text = [&text_calls, &text_mask](const uint8_t *, int width, int, float, float,
+							   TextDetectionResult &out, std::string &) -> bool {
+			text_calls.fetch_add(1, std::memory_order_relaxed);
+			if (width == static_cast<int>(W)) {
+				out.mask = text_mask;
+				out.boxes = {{0.75f, 0.75f, 0.19f, 0.21f, 0.9f}};
+			} else {
+				out.mask.width = text_mask.width;
+				out.mask.height = text_mask.height;
+				out.mask.data.assign(text_mask.data.size(), 0);
+			}
+			return true;
+		};
+
+		relay::PipelineConfig pcfg{};
+		pcfg.nominal_fps = 30.0f;
+		pcfg.target_delay_ms = 0;
+		pcfg.initial_live.mask_type = relay::MaskStyle::Solid;
+		pcfg.initial_live.solid_color = {0, 200, 0, 255};
+		pcfg.initial_live.blur_text = true;
+		pcfg.initial_live.text_stride = 2;
+
+		relay::RelayPipeline pipe(pcfg, mock_face, "Mock", mock_text);
+		CHECK(pipe.start());
+
+		auto in = make_solid_frame(W, H, 200, 200, 200);
+		std::vector<uint8_t> out(in.size(), 0);
+		uint64_t f = 0;
+		// Three frames at W x H leave the stride counter on a skip slot.
+		for (; f < 3; ++f) {
+			CHECK(pipe.process_frame(in.data(), out.data(), W, H, f * kStepNs));
+			CHECK(pipe.wait_for_idle(1000));
+		}
+		CHECK(text_calls.load() == 2);
+
+		auto in2 = make_solid_frame(W2, H2, 200, 200, 200);
+		std::vector<uint8_t> out2(in2.size(), 0);
+		for (int i = 0; i < 2; ++i, ++f) {
+			CHECK(pipe.process_frame(in2.data(), out2.data(), W2, H2, f * kStepNs));
+			CHECK(pipe.wait_for_idle(1000));
+		}
+		// The first new-resolution frame runs the detector (empty mask) instead of
+		// inheriting the old source's mask, so the text region stays untouched.
+		CHECK(text_calls.load() == 3);
+		CHECK(pipe.snapshot_telemetry().status_label == "SAFE");
+		CHECK(pixel_equals(out2, W2, 163, 122, 200, 200, 200));
+
+		pipe.stop();
+	}
+
 	// 5d. HTTP control API & UI expose text blur settings with default blur_text=false.
 	{
 		auto mock_face = [](const uint8_t *, int, int, std::vector<FaceDetection> &, std::string &) -> bool {

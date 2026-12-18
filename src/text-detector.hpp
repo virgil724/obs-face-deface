@@ -66,6 +66,21 @@ public:
 	virtual void set_mask_padding(float padding) = 0;
 };
 
+// Minimum temporal hold for text masks. Text results land asynchronously for
+// an older capture time and only every `stride` detector runs (the worker
+// also drops frames while busy), so a hold shorter than one detection cycle
+// leaves text unmasked between results; hold_ms == 0 would never mask at all.
+// Callers use max(hold_ms, text_mask_min_hold_ms(...)).
+inline uint32_t text_mask_min_hold_ms(uint32_t stride, float frame_interval_ms, float inference_ms)
+{
+	const float interval = std::max(frame_interval_ms, 1.0f);
+	const float infer = std::max(inference_ms, 0.0f);
+	const float cadence = std::max(interval, infer);
+	const float cycle = static_cast<float>(std::max(stride, 1u)) * cadence + infer;
+	const float ms = cycle * 1.5f + interval;
+	return static_cast<uint32_t>(std::min(ms, 10000.0f)) + 1u;
+}
+
 // Temporal hold + short-window union for text masks so moving text does not
 // flicker across frames or when inference runs at a configurable frame stride.
 class TextMaskTemporalHold {

@@ -92,15 +92,28 @@ void union_r8_masks(TextMaskBuffer &dst, const TextMaskBuffer &src)
 		return;
 	}
 
-	// Resample `src` onto `dst` using nearest-neighbor max projection.
+	// Resample `src` onto `dst` with a max over the full src span each dst pixel
+	// covers, so thin text rows/columns are never skipped when src is larger.
+	auto span = [](int i, int src_len, int dst_len, int &lo, int &hi) {
+		lo = std::clamp(static_cast<int>((static_cast<int64_t>(i) * src_len) / dst_len), 0, src_len - 1);
+		hi = static_cast<int>((static_cast<int64_t>(i + 1) * src_len + dst_len - 1) / dst_len);
+		hi = std::clamp(hi, lo + 1, src_len);
+	};
 	for (int y = 0; y < dst.height; ++y) {
-		const int sy = std::clamp((y * src.height) / dst.height, 0, src.height - 1);
-		const uint8_t *src_row = src.data.data() + static_cast<size_t>(sy) * static_cast<size_t>(src.width);
+		int sy0 = 0, sy1 = 0;
+		span(y, src.height, dst.height, sy0, sy1);
 		uint8_t *dst_row = dst.data.data() + static_cast<size_t>(y) * static_cast<size_t>(dst.width);
 		for (int x = 0; x < dst.width; ++x) {
-			const int sx = std::clamp((x * src.width) / dst.width, 0, src.width - 1);
-			if (src_row[sx] > dst_row[x])
-				dst_row[x] = src_row[sx];
+			int sx0 = 0, sx1 = 0;
+			span(x, src.width, dst.width, sx0, sx1);
+			uint8_t v = dst_row[x];
+			for (int sy = sy0; sy < sy1; ++sy) {
+				const uint8_t *src_row =
+					src.data.data() + static_cast<size_t>(sy) * static_cast<size_t>(src.width);
+				for (int sx = sx0; sx < sx1; ++sx)
+					v = std::max(v, src_row[sx]);
+			}
+			dst_row[x] = v;
 		}
 	}
 }

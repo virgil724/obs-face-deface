@@ -190,6 +190,57 @@ void test_union_r8_masks()
 	CHECK(a.data[0] == 0);
 }
 
+void test_union_r8_masks_downscale()
+{
+	std::printf("[test] union_r8_masks keeps thin rows when src is larger than dst...\n");
+
+	// 8x8 dst, 8x12 src: point sampling reads src rows 0,1,3,4,6,7,9,10 only, so
+	// a one-pixel text row at 2, 5, 8 or 11 used to vanish. Every row must survive.
+	for (int row = 0; row < 12; ++row) {
+		TextMaskBuffer dst;
+		dst.width = 8;
+		dst.height = 8;
+		dst.data.assign(64, 0);
+		TextMaskBuffer src;
+		src.width = 8;
+		src.height = 12;
+		src.data.assign(96, 0);
+		for (int x = 0; x < 8; ++x)
+			src.data[static_cast<size_t>(row) * 8 + static_cast<size_t>(x)] = 200;
+		union_r8_masks(dst, src);
+		size_t nonzero = 0;
+		for (uint8_t v : dst.data)
+			nonzero += v == 200 ? 1 : 0;
+		CHECK(nonzero >= 8);
+	}
+}
+
+void test_text_min_hold()
+{
+	std::printf("[test] text_mask_min_hold_ms covers one detection cycle...\n");
+
+	// 30 fps, stride 2, 20 ms inference: next result lands ~2*33+20 ms later.
+	const uint32_t h = text_mask_min_hold_ms(2, 33.3f, 20.0f);
+	CHECK(h > 2 * 33 + 20);
+	CHECK(h < 1000);
+	// Slow detector: cadence is bounded by inference, not the frame rate.
+	CHECK(text_mask_min_hold_ms(2, 33.3f, 120.0f) > 2 * 120 + 120);
+	// With hold_ms == 0 the caller's max(hold_ms, h) is h: the mask must survive
+	// until the next result arrives.
+	TextMaskTemporalHold hold;
+	TextMaskBuffer m;
+	m.width = 4;
+	m.height = 4;
+	m.data.assign(16, 0);
+	m.data[5] = 255;
+	constexpr uint64_t kMs = 1000000ULL;
+	hold.update(100ULL * kMs, m, {});
+	TextMaskBuffer out_m;
+	std::vector<TextDetectionBox> out_b;
+	CHECK(hold.resolve((100ULL + 90ULL) * kMs, h, out_m, out_b));
+	CHECK(!hold.resolve((100ULL + 90ULL) * kMs, 0, out_m, out_b));
+}
+
 void test_temporal_hold()
 {
 	std::printf("[test] TextMaskTemporalHold anti-flicker union & expiry...\n");
@@ -398,6 +449,8 @@ int main(int argc, char **argv)
 	test_dilate_r8_mask();
 	test_decode_probability_map();
 	test_union_r8_masks();
+	test_union_r8_masks_downscale();
+	test_text_min_hold();
 	test_temporal_hold();
 	test_lookahead_text_union();
 

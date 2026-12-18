@@ -151,6 +151,7 @@ void RelayPipeline::worker_loop()
 	bool text_ready = false;
 	bool text_attempted = false;
 	uint64_t text_frame_counter = 0;
+	uint64_t text_generation = 0;
 	TextMaskBuffer last_text_mask;
 	std::vector<TextDetectionBox> last_text_boxes;
 
@@ -252,6 +253,7 @@ void RelayPipeline::worker_loop()
 	for (;;) {
 		PendingFrame job{};
 		bool have_job = false;
+		bool reload = false;
 		{
 			std::unique_lock<std::mutex> lock(worker_mutex_);
 			worker_cv_.wait(lock,
@@ -260,6 +262,7 @@ void RelayPipeline::worker_loop()
 				break;
 			if (text_reload_requested_) {
 				text_reload_requested_ = false;
+				reload = true;
 				worker_busy_ = true;
 			}
 			if (has_pending_) {
@@ -270,6 +273,11 @@ void RelayPipeline::worker_loop()
 			}
 		}
 
+		// A blur_text toggle can turn off and back on before this thread wakes, so
+		// it may never observe want_text == false. Retry a failed load on every
+		// toggle instead of relying on that reset.
+		if (reload && !text_ready)
+			text_attempted = false;
 		sync_text_detector();
 		const bool want_text = worker_blur_text_.load(std::memory_order_acquire);
 		const bool txt_err = want_text && text_model_error_.load(std::memory_order_acquire);
@@ -308,6 +316,14 @@ void RelayPipeline::worker_loop()
 					text_ok = false;
 					det_err = text_error.empty() ? "DBNet text detector not ready" : text_error;
 				} else {
+					// A resolution change bumps the generation; never reuse the
+					// previous source's mask on a stride-skipped frame.
+					if (job.generation != text_generation) {
+						text_generation = job.generation;
+						text_frame_counter = 0;
+						last_text_mask.clear();
+						last_text_boxes.clear();
+					}
 					const uint32_t stride =
 						std::max(worker_text_stride_.load(std::memory_order_relaxed), 1u);
 					const bool run_text_now =
@@ -544,6 +560,11 @@ bool RelayPipeline::process_frame(const uint8_t *in_rgba, uint8_t *out_rgba, uin
 	const bool detector_stalled = has_ever_detected_ && (capture_ns > last_detection_capture_ns_) &&
 				      ((capture_ns - last_detection_capture_ns_) > stale_ns);
 
+	const float fps = measured_fps_ > 0.0 ? static_cast<float>(measured_fps_) : config_.nominal_fps;
+	const uint32_t text_hold_ms =
+		std::max(cfg.hold_ms, text_mask_min_hold_ms(cfg.text_stride, fps > 0.0f ? 1000.0f / fps : 33.3f,
+							    last_inference_ms_));
+
 	bool fail_closed = false;
 	std::vector<TrackedFace> faces_to_mask;
 	TextMaskBuffer active_text_mask;
@@ -564,7 +585,7 @@ bool RelayPipeline::process_frame(const uint8_t *in_rgba, uint8_t *out_rgba, uin
 				faces_to_mask = tracker_.predict(dec.capture_ns);
 				merge_detection_union(faces_to_mask, dec.faces);
 				if (cfg.blur_text) {
-					text_hold_.resolve(dec.capture_ns, cfg.hold_ms, active_text_mask,
+					text_hold_.resolve(dec.capture_ns, text_hold_ms, active_text_mask,
 							   active_text_boxes);
 					if (dec.text_mask.valid()) {
 						if (active_text_mask.valid())
@@ -584,7 +605,7 @@ bool RelayPipeline::process_frame(const uint8_t *in_rgba, uint8_t *out_rgba, uin
 		if (!fail_closed) {
 			faces_to_mask = tracker_.predict(capture_ns);
 			if (cfg.blur_text)
-				text_hold_.resolve(capture_ns, cfg.hold_ms, active_text_mask, active_text_boxes);
+				text_hold_.resolve(capture_ns, text_hold_ms, active_text_mask, active_text_boxes);
 		}
 	}
 	if (!cfg.blur_text)
@@ -684,8 +705,9 @@ void RelayPipeline::update_live_config(const LiveConfig &cfg)
 	worker_text_threshold_.store(sanitized.text_threshold, std::memory_order_relaxed);
 	worker_text_mask_padding_.store(sanitized.text_mask_padding, std::memory_order_relaxed);
 	worker_text_stride_.store(sanitized.text_stride, std::memory_order_relaxed);
-	if (!sanitized.blur_text)
-		text_model_error_.store(false, std::memory_order_release);
+	// text_model_error_ is owned by the worker; readers already gate it on
+	// blur_text, so a stale error just keeps re-enabling fail-closed until the
+	// worker retries the load.
 	if (blur_text_changed) {
 		{
 			std::lock_guard<std::mutex> lock(worker_mutex_);

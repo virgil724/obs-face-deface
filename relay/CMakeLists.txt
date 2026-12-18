@@ -73,6 +73,7 @@ endif()
 add_library(relay-lib STATIC
   src/frame-masker.cpp
   src/relay-pipeline.cpp
+  src/relay-state.cpp
   src/ffmpeg-runner.cpp
   src/http-control.cpp
 )

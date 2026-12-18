@@ -12,6 +12,7 @@
 #include "frame-masker.hpp"
 #include "http-control.hpp"
 #include "relay-pipeline.hpp"
+#include "relay-state.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -19,6 +20,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -339,6 +342,197 @@ void test_frame_masker()
 		const double std_after = region_red_stddev(frame_blur, W, 16, 16, W - 16, H - 16);
 		CHECK(std_after < 15.0);
 	}
+
+	// 1g. Bit-exact equivalence between optimized 3-pass box blur and naive reference
+	// across standard, boundary (w == diam +/- 1), narrow/short, and edge-clamped ROIs.
+	{
+		auto ref_box_radius_for_sigma = [](float sigma) -> int {
+			if (sigma <= 0.5f)
+				return 1;
+			const float ideal_w = std::sqrt(4.0f * sigma * sigma + 1.0f);
+			int r = static_cast<int>(std::floor((ideal_w - 1.0f) * 0.5f + 0.5f));
+			return std::max(r, 1);
+		};
+
+		auto ref_box_blur_3pass_rgba = [](std::vector<uint8_t> &buf, int w, int h, int radius) {
+			const int diam = radius * 2 + 1;
+			const size_t stride = static_cast<size_t>(w) * 4u;
+			std::vector<uint8_t> tmp(buf.size());
+
+			for (int pass = 0; pass < 3; ++pass) {
+				// Reference horizontal pass
+				for (int y = 0; y < h; ++y) {
+					const uint8_t *row_in = buf.data() + static_cast<size_t>(y) * stride;
+					uint8_t *row_out = tmp.data() + static_cast<size_t>(y) * stride;
+					int acc[4] = {0, 0, 0, 0};
+					for (int k = -radius; k <= radius; ++k) {
+						const int sx = std::clamp(k, 0, w - 1);
+						const uint8_t *p = row_in + static_cast<size_t>(sx) * 4u;
+						for (int c = 0; c < 4; ++c)
+							acc[c] += p[c];
+					}
+					for (int x = 0; x < w; ++x) {
+						uint8_t *out = row_out + static_cast<size_t>(x) * 4u;
+						for (int c = 0; c < 4; ++c)
+							out[c] = static_cast<uint8_t>((acc[c] + diam / 2) / diam);
+						const int lx = std::clamp(x - radius, 0, w - 1);
+						const int rx = std::clamp(x + radius + 1, 0, w - 1);
+						const uint8_t *pl = row_in + static_cast<size_t>(lx) * 4u;
+						const uint8_t *pr = row_in + static_cast<size_t>(rx) * 4u;
+						for (int c = 0; c < 4; ++c)
+							acc[c] += static_cast<int>(pr[c]) - static_cast<int>(pl[c]);
+					}
+				}
+				// Reference vertical pass
+				for (int x = 0; x < w; ++x) {
+					const size_t col_off = static_cast<size_t>(x) * 4u;
+					int acc[4] = {0, 0, 0, 0};
+					for (int k = -radius; k <= radius; ++k) {
+						const int sy = std::clamp(k, 0, h - 1);
+						const uint8_t *p = tmp.data() + static_cast<size_t>(sy) * stride + col_off;
+						for (int c = 0; c < 4; ++c)
+							acc[c] += p[c];
+					}
+					for (int y = 0; y < h; ++y) {
+						uint8_t *out = buf.data() + static_cast<size_t>(y) * stride + col_off;
+						for (int c = 0; c < 4; ++c)
+							out[c] = static_cast<uint8_t>((acc[c] + diam / 2) / diam);
+						const int ty = std::clamp(y - radius, 0, h - 1);
+						const int by = std::clamp(y + radius + 1, 0, h - 1);
+						const uint8_t *pt = tmp.data() + static_cast<size_t>(ty) * stride + col_off;
+						const uint8_t *pb = tmp.data() + static_cast<size_t>(by) * stride + col_off;
+						for (int c = 0; c < 4; ++c)
+							acc[c] += static_cast<int>(pb[c]) - static_cast<int>(pt[c]);
+					}
+				}
+			}
+		};
+
+		auto make_noise_frame = [](uint32_t w, uint32_t h, uint32_t seed) {
+			std::vector<uint8_t> buf(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+			uint32_t s = seed;
+			for (size_t i = 0; i < buf.size(); i += 4) {
+				s = s * 1664525u + 1013904223u;
+				buf[i + 0] = static_cast<uint8_t>((s >> 24) & 0xFFu);
+				s = s * 1664525u + 1013904223u;
+				buf[i + 1] = static_cast<uint8_t>((s >> 24) & 0xFFu);
+				s = s * 1664525u + 1013904223u;
+				buf[i + 2] = static_cast<uint8_t>((s >> 24) & 0xFFu);
+				buf[i + 3] = 255;
+			}
+			return buf;
+		};
+
+		struct BlurCase {
+			uint32_t w;
+			uint32_t h;
+			float strength;
+		};
+		// All cases keep sigma < 14.0f (scale == 1) so box_blur_3pass_rgba runs directly at 1:1.
+		const BlurCase cases[] = {
+			// Standard dimensions (w > diam, h > diam)
+			{128, 96, 1.0f},  // sigma = 2.56, radius = 2, diam = 5
+			{160, 120, 2.0f}, // sigma = 6.40, radius = 6, diam = 13
+			{200, 150, 3.0f}, // sigma = 12.0, radius = 12, diam = 25
+			// Boundary around diam = 5 (sigma = 2.0, radius = 2)
+			{4, 4, 0.5f},
+			{5, 5, 0.5f},
+			{6, 6, 0.5f},
+			// Boundary around diam = 13 (w = 300 -> sigma = 6.0 with strength = 1.0 -> radius = 6)
+			{12, 12, 0.5f},
+			{13, 13, 0.5f},
+			{14, 14, 0.5f},
+			// Narrow and short ROIs (w <= diam or h <= diam)
+			{1, 1, 1.0f},
+			{1, 25, 1.0f},
+			{25, 1, 1.0f},
+			{2, 3, 1.0f},
+			{3, 2, 1.0f},
+			{3, 40, 1.0f},
+			{40, 3, 1.0f},
+		};
+
+		StaticZonesConfig full_zone;
+		full_zone.set_zone(0, StaticZone{true, 0.0f, 0.0f, 1.0f, 1.0f});
+
+		uint32_t seed = 0xC0FFEEu;
+		for (const BlurCase &tc : cases) {
+			auto actual = make_noise_frame(tc.w, tc.h, seed++);
+			auto expected = actual;
+
+			relay::MaskConfig cfg{};
+			cfg.style = relay::MaskStyle::Blur;
+			cfg.strength = tc.strength;
+			cfg.adaptive_floor = false;
+
+			masker.apply(actual.data(), tc.w, tc.h, 0, {}, cfg, &full_zone);
+
+			const float sigma = std::max(2.0f, blur_sigma_pixels(tc.w, tc.strength));
+			const int radius = ref_box_radius_for_sigma(sigma);
+			ref_box_blur_3pass_rgba(expected, static_cast<int>(tc.w), static_cast<int>(tc.h), radius);
+
+			CHECK(actual == expected);
+		}
+
+		// Edge-clamped partial static zones touching each border of a larger frame.
+		const uint32_t fw = 96;
+		const uint32_t fh = 72;
+		const StaticZone edge_zones[] = {
+			{true, 0.0f, 0.0f, 0.15f, 0.15f},   // top-left corner
+			{true, 0.85f, 0.85f, 0.15f, 0.15f}, // bottom-right corner
+			{true, 0.0f, 0.40f, 1.0f, 0.05f},   // thin full-width horizontal strip
+			{true, 0.45f, 0.0f, 0.05f, 1.0f},   // thin full-height vertical strip
+		};
+		for (const StaticZone &ez : edge_zones) {
+			auto actual = make_noise_frame(fw, fh, seed++);
+			auto expected = actual;
+
+			StaticZonesConfig zones;
+			zones.set_zone(0, ez);
+
+			relay::MaskConfig cfg{};
+			cfg.style = relay::MaskStyle::Blur;
+			cfg.strength = 2.0f; // sigma = 3.84 < 14.0 -> scale == 1
+			cfg.adaptive_floor = false;
+
+			masker.apply(actual.data(), fw, fh, 0, {}, cfg, &zones);
+
+			const float sigma = std::max(2.0f, blur_sigma_pixels(fw, cfg.strength));
+			const int radius = ref_box_radius_for_sigma(sigma);
+			const int pad = std::clamp(static_cast<int>(std::ceil(sigma * 2.0f)), 4, 96);
+			const auto rects = zones.active_pixel_rects(fw, fh);
+			for (const PixelRect &rect : rects) {
+				const int rx0 = static_cast<int>(std::min(rect.x, fw));
+				const int ry0 = static_cast<int>(std::min(rect.y, fh));
+				const int rx1 = static_cast<int>(std::min(rect.x + rect.w, fw));
+				const int ry1 = static_cast<int>(std::min(rect.y + rect.h, fh));
+				const int x0 = std::max(0, rx0 - pad);
+				const int y0 = std::max(0, ry0 - pad);
+				const int x1 = std::min(static_cast<int>(fw), rx1 + pad);
+				const int y1 = std::min(static_cast<int>(fh), ry1 + pad);
+				const int rw = x1 - x0;
+				const int rh = y1 - y0;
+				std::vector<uint8_t> roi(static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u);
+				for (int y = 0; y < rh; ++y) {
+					std::memcpy(roi.data() + static_cast<size_t>(y) * static_cast<size_t>(rw) * 4u,
+						    expected.data() + (static_cast<size_t>(y0 + y) * fw + static_cast<size_t>(x0)) * 4u,
+						    static_cast<size_t>(rw) * 4u);
+				}
+				ref_box_blur_3pass_rgba(roi, rw, rh, radius);
+				for (int y = ry0; y < ry1; ++y) {
+					for (int x = rx0; x < rx1; ++x) {
+						const uint8_t *bp = roi.data() + (static_cast<size_t>(y - y0) * static_cast<size_t>(rw) +
+										  static_cast<size_t>(x - x0)) * 4u;
+						uint8_t *dst = expected.data() + (static_cast<size_t>(y) * fw + static_cast<size_t>(x)) * 4u;
+						dst[0] = bp[0];
+						dst[1] = bp[1];
+						dst[2] = bp[2];
+					}
+				}
+			}
+			CHECK(actual == expected);
+		}
+	}
 }
 
 // =========================================================================
@@ -612,6 +806,12 @@ void test_http_control()
 		CHECK(r_index.status == 200);
 		CHECK(r_index.body.find("deface-relay") != std::string::npos);
 		CHECK(r_index.body.find("PANIC BLACKOUT") != std::string::npos);
+		CHECK(r_index.body.find("user-scalable=no") == std::string::npos);
+		CHECK(r_index.body.find("maximum-scale=1") == std::string::npos);
+		CHECK(r_index.body.find("degradeBanner") != std::string::npos);
+		CHECK(r_index.body.find("authCard") != std::string::npos);
+		CHECK(r_index.body.find("cStrength") != std::string::npos);
+		CHECK(r_index.body.find("cHold") != std::string::npos);
 
 		// GET /api/status
 		const auto r_status = send_http_request(port, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -645,6 +845,7 @@ void test_http_control()
 		// POST /api/config JSON hot-update
 		const std::string c_body =
 			"{\"confidence\":0.55,\"mask_type\":\"pixelate\",\"mask_scale\":1.35,"
+			"\"strength\":1.75,\"hold_ms\":850,"
 			"\"coast_ms\":2200,\"coast_damping\":0.40,\"motion_tripwire\":true}";
 		const auto r_cfg = send_http_request(
 			port, "POST /api/config HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
@@ -655,6 +856,8 @@ void test_http_control()
 		CHECK(std::fabs(live.confidence - 0.55f) < 0.01f);
 		CHECK(live.mask_type == relay::MaskStyle::Pixelate);
 		CHECK(std::fabs(live.mask_scale - 1.35f) < 0.01f);
+		CHECK(std::fabs(live.strength - 1.75f) < 0.01f);
+		CHECK(live.hold_ms == 850);
 		CHECK(live.coast_ms == 2200);
 		CHECK(std::fabs(live.coast_damping - 0.40f) < 0.01f);
 		CHECK(live.motion_tripwire);
@@ -692,14 +895,29 @@ void test_http_control()
 		const uint16_t port = server.bound_port();
 		CHECK(port > 0);
 
-		// Unauthorized without token
+		// Static HTML shell is served on GET / and GET /index.html without a token
+		// so the browser can render the inline token prompt.
+		const auto r_shell = send_http_request(port, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(r_shell.status == 200);
+		CHECK(r_shell.body.find("authCard") != std::string::npos);
+		const auto r_shell_idx = send_http_request(port, "GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(r_shell_idx.status == 200);
+
+		// All /api/* endpoints strictly enforce HTTP 401 without a valid token.
 		CHECK(send_http_request(port, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n").status == 401);
-		CHECK(send_http_request(port, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").status == 401);
 		CHECK(send_http_request(
 			      port,
 			      "POST /api/panic?enabled=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\nContent-Length: 0\r\n\r\n")
 			      .status == 401);
 		CHECK(!pipe.is_panic());
+		const std::string unauth_cfg = "{\"strength\":2.5,\"hold_ms\":1200}";
+		CHECK(send_http_request(
+			      port, "POST /api/config HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+				    "Content-Length: " +
+					    std::to_string(unauth_cfg.size()) + "\r\n\r\n" + unauth_cfg)
+			      .status == 401);
+		CHECK(std::fabs(pipe.live_config().strength - 1.0f) < 0.01f);
+		CHECK(pipe.live_config().hold_ms == 500);
 
 		// Authorized via Authorization: Bearer
 		const auto ok_bearer = send_http_request(
@@ -824,7 +1042,360 @@ void test_ffmpeg_builders()
 }
 
 // =========================================================================
-// 5. Optional DBNet Text Blur (FrameMasker + RelayPipeline + HTTP Control)
+// 5. Atomic State File, Reconnect Reset, & ffprobe Retry Tests
+// =========================================================================
+void test_state_persistence_and_reconnect()
+{
+	std::printf("[test] State persistence, stream reset & ffprobe retry...\n");
+
+	namespace fs = std::filesystem;
+	const fs::path tmp_dir = fs::temp_directory_path() / "deface_relay_unit_test_state";
+	std::error_code ec;
+	fs::remove_all(tmp_dir, ec);
+	fs::create_directories(tmp_dir, ec);
+
+	// 5a. Atomic state file round-trip + no leftover sibling .tmp files.
+	{
+		const fs::path state_path = tmp_dir / "state.json";
+		relay::PersistedState orig{};
+		orig.panic = true;
+		orig.config.confidence = 0.42f;
+		orig.config.mask_type = relay::MaskStyle::SolidCore;
+		orig.config.strength = 1.75f;
+		orig.config.mask_scale = 1.45f;
+		orig.config.adaptive_floor = false;
+		orig.config.hold_ms = 650;
+		orig.config.coast_ms = 2400;
+		orig.config.coast_damping = 0.35f;
+		orig.config.motion_tripwire = true;
+		orig.config.motion_threshold = 0.22f;
+		orig.config.motion_recovery_frames = 6;
+		orig.config.crowd_mode = false;
+		orig.config.cover_all_style = relay::CoverAllStyle::FastBlur;
+		orig.config.solid_color = {12, 34, 56, 255};
+		orig.config.panic_color = {99, 10, 20, 255};
+		orig.config.blur_text = true;
+		orig.config.text_threshold = 0.44f;
+		orig.config.text_mask_padding = 0.35f;
+		orig.config.text_stride = 4;
+
+		std::string err;
+		CHECK(relay::save_state_file_atomic(state_path.string(), orig, err));
+		CHECK(fs::exists(state_path));
+
+		// Ensure no leftover .tmp files in directory.
+		size_t file_count = 0;
+		for (const auto &entry : fs::directory_iterator(tmp_dir)) {
+			(void)entry;
+			++file_count;
+		}
+		CHECK(file_count == 1);
+
+		relay::PersistedState loaded{};
+		CHECK(relay::load_state_file(state_path.string(), loaded, err) == relay::StateLoadResult::Loaded);
+		CHECK(loaded.panic == true);
+		CHECK(std::fabs(loaded.config.confidence - 0.42f) < 0.002f);
+		CHECK(loaded.config.mask_type == relay::MaskStyle::SolidCore);
+		CHECK(std::fabs(loaded.config.strength - 1.75f) < 0.002f);
+		CHECK(std::fabs(loaded.config.mask_scale - 1.45f) < 0.002f);
+		CHECK(loaded.config.adaptive_floor == false);
+		CHECK(loaded.config.hold_ms == 650);
+		CHECK(loaded.config.coast_ms == 2400);
+		CHECK(std::fabs(loaded.config.coast_damping - 0.35f) < 0.002f);
+		CHECK(loaded.config.motion_tripwire == true);
+		CHECK(std::fabs(loaded.config.motion_threshold - 0.22f) < 0.002f);
+		CHECK(loaded.config.motion_recovery_frames == 6);
+		CHECK(loaded.config.crowd_mode == false);
+		CHECK(loaded.config.cover_all_style == relay::CoverAllStyle::FastBlur);
+		CHECK(loaded.config.solid_color.r == 12 && loaded.config.solid_color.g == 34 &&
+		      loaded.config.solid_color.b == 56);
+		CHECK(loaded.config.panic_color.r == 99 && loaded.config.panic_color.g == 10 &&
+		      loaded.config.panic_color.b == 20);
+		CHECK(loaded.config.blur_text == true);
+		CHECK(std::fabs(loaded.config.text_threshold - 0.44f) < 0.002f);
+		CHECK(std::fabs(loaded.config.text_mask_padding - 0.35f) < 0.002f);
+		CHECK(loaded.config.text_stride == 4);
+	}
+
+	// 5b. Missing state file returns NotFound; corrupt/truncated state file falls back cleanly.
+	{
+		relay::PersistedState defaults{};
+		defaults.panic = false;
+		defaults.config.confidence = 0.37f;
+		defaults.config.coast_ms = 1234;
+		std::string err;
+
+		CHECK(relay::load_state_file((tmp_dir / "does_not_exist.json").string(), defaults, err) ==
+		      relay::StateLoadResult::NotFound);
+		CHECK(!defaults.panic);
+		CHECK(defaults.config.coast_ms == 1234);
+
+		const fs::path corrupt_path = tmp_dir / "corrupt.json";
+		{
+			std::ofstream ofs(corrupt_path, std::ios::binary);
+			ofs << "{\"panic\": true, \"confidence\": 0.55"; // Truncated JSON (missing '}')
+		}
+		CHECK(relay::load_state_file(corrupt_path.string(), defaults, err) ==
+		      relay::StateLoadResult::CorruptOrIoError);
+		// Defaults must remain untouched after corrupt load!
+		CHECK(!defaults.panic);
+		CHECK(std::fabs(defaults.config.confidence - 0.37f) < 0.001f);
+		CHECK(defaults.config.coast_ms == 1234);
+
+		{
+			std::ofstream ofs(corrupt_path, std::ios::binary | std::ios::trunc);
+			ofs << "not json at all!!!";
+		}
+		CHECK(relay::load_state_file(corrupt_path.string(), defaults, err) ==
+		      relay::StateLoadResult::CorruptOrIoError);
+		CHECK(!defaults.panic);
+		CHECK(defaults.config.coast_ms == 1234);
+	}
+
+	// 5c. Stream reset preserves panic_, live_config_, and detector while enforcing fail-closed warmup.
+	{
+		constexpr uint32_t W = 160;
+		constexpr uint32_t H = 120;
+		constexpr uint64_t kStepNs = 33333333ULL;
+
+		auto mock_detector = [](const uint8_t *, int, int, std::vector<FaceDetection> &faces,
+					std::string &) -> bool {
+			FaceDetection d{};
+			d.cx = 0.5f;
+			d.cy = 0.5f;
+			d.width = 0.25f;
+			d.height = 0.30f;
+			d.score = 0.90f;
+			faces.push_back(d);
+			return true;
+		};
+
+		relay::PipelineConfig pcfg{};
+		pcfg.nominal_fps = 30.0f;
+		pcfg.target_delay_ms = 150; // 5 delay frames @ 30 fps
+		pcfg.initial_live.mask_type = relay::MaskStyle::Solid;
+		pcfg.initial_live.solid_color = {11, 22, 33, 255};
+		pcfg.initial_live.panic_color = {0, 0, 0, 255};
+
+		relay::RelayPipeline pipe(pcfg, mock_detector, "MockGPU");
+		CHECK(pipe.start());
+
+		auto in = make_solid_frame(W, H, 200, 200, 200);
+		std::vector<uint8_t> out(in.size(), 255);
+
+		// Warm up session #1 -> SAFE.
+		for (int i = 0; i <= 5; ++i) {
+			CHECK(pipe.process_frame(in.data(), out.data(), W, H, static_cast<uint64_t>(i) * kStepNs));
+			CHECK(pipe.wait_for_idle(1000));
+		}
+		CHECK(pipe.snapshot_telemetry().status_label == "SAFE");
+
+		// Arm panic and update live config before stream drop.
+		pipe.set_panic(true);
+		auto live = pipe.live_config();
+		live.confidence = 0.61f;
+		live.coast_ms = 2700;
+		pipe.update_live_config(live);
+
+		// Simulate disconnect + stream reset.
+		pipe.reset_stream_state(30.0f);
+		pipe.set_stream_state(relay::StreamState::Reconnecting, 2, 1000, "ingest EOF");
+
+		const auto recon_snap = pipe.snapshot_telemetry();
+		CHECK(pipe.is_panic());
+		CHECK(recon_snap.panic);
+		CHECK(recon_snap.reconnecting);
+		CHECK(recon_snap.stream_state == relay::StreamState::Reconnecting);
+		CHECK(recon_snap.status_label == "PANIC"); // Panic remains highest priority.
+		CHECK(recon_snap.active_provider == "MockGPU");
+		CHECK(std::fabs(pipe.live_config().confidence - 0.61f) < 0.005f);
+		CHECK(pipe.live_config().coast_ms == 2700);
+
+		// Reconnect session #2: panic stays active -> full blackout on every frame.
+		pipe.set_stream_state(relay::StreamState::Streaming, 0, 0, "");
+		CHECK(pipe.process_frame(in.data(), out.data(), W, H, 0));
+		CHECK(pipe.wait_for_idle(1000));
+		CHECK(pixel_equals(out, W, 5, 5, 0, 0, 0));
+		CHECK(pipe.snapshot_telemetry().panic);
+		CHECK(pipe.snapshot_telemetry().fail_closed); // Lookahead ring is still warming up!
+
+		// Disarm panic mid-warmup -> MUST STILL fail-closed until ring warms up (frames 1..4).
+		pipe.set_panic(false);
+		for (int i = 1; i < 5; ++i) {
+			CHECK(pipe.process_frame(in.data(), out.data(), W, H, static_cast<uint64_t>(i) * kStepNs));
+			CHECK(pipe.wait_for_idle(1000));
+			CHECK(pipe.snapshot_telemetry().fail_closed);
+			CHECK(pixel_equals(out, W, 5, 5, 0, 0, 0));
+		}
+		// Frame 5 finishes warmup -> SAFE again with preserved live_config!
+		CHECK(pipe.process_frame(in.data(), out.data(), W, H, 5ULL * kStepNs));
+		CHECK(pipe.wait_for_idle(1000));
+		CHECK(!pipe.snapshot_telemetry().fail_closed);
+		CHECK(pipe.snapshot_telemetry().status_label == "SAFE");
+		CHECK(pixel_equals(out, W, 5, 5, 200, 200, 200));
+
+		pipe.stop();
+	}
+
+	// 5d. HTTP control server remains reachable during RECONNECTING, persists panic/config,
+	//     and a restarted RelayPipeline restores them from disk before the first frame.
+	{
+		const fs::path http_state_path = tmp_dir / "http_state.json";
+		auto mock_detector = [](const uint8_t *, int, int, std::vector<FaceDetection> &, std::string &) -> bool {
+			return true;
+		};
+
+		{
+			relay::PipelineConfig pcfg{};
+			pcfg.nominal_fps = 30.0f;
+			pcfg.state_file_path = http_state_path.string();
+			relay::RelayPipeline pipe(pcfg, mock_detector, "Mock");
+			CHECK(pipe.start());
+			pipe.set_stream_state(relay::StreamState::Reconnecting, 3, 2000, "rtsp timeout");
+
+			relay::HttpControlConfig hcfg{};
+			hcfg.bind_address = "127.0.0.1";
+			hcfg.port = 0;
+			relay::HttpControlServer server(pipe, hcfg);
+			std::string err;
+			CHECK(server.start(err));
+			const uint16_t port = server.bound_port();
+			CHECK(port > 0);
+
+			// GET /api/status returns HTTP 200 with RECONNECTING status while offline.
+			const auto r_st = send_http_request(port, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+			CHECK(r_st.status == 200);
+			CHECK(r_st.body.find("\"status\":\"RECONNECTING\"") != std::string::npos);
+			CHECK(r_st.body.find("\"stream_state\":\"reconnecting\"") != std::string::npos);
+			CHECK(r_st.body.find("\"reconnecting\":true") != std::string::npos);
+			CHECK(r_st.body.find("\"reconnect_attempts\":3") != std::string::npos);
+
+			// Toggle panic ON and update config while offline.
+			const std::string p_body = "{\"enabled\":true}";
+			const auto r_p = send_http_request(
+				port, "POST /api/panic HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+				      "Content-Length: " +
+					      std::to_string(p_body.size()) + "\r\n\r\n" + p_body);
+			CHECK(r_p.status == 200);
+			CHECK(pipe.is_panic());
+
+			const std::string c_body = "{\"confidence\":0.48,\"coast_ms\":3100,\"mask_type\":\"pixelate\"}";
+			const auto r_c = send_http_request(
+				port, "POST /api/config HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+				      "Content-Length: " +
+					      std::to_string(c_body.size()) + "\r\n\r\n" + c_body);
+			CHECK(r_c.status == 200);
+
+			server.stop();
+			pipe.stop();
+		}
+
+		// Simulate process restart: load state file into a fresh RelayPipeline.
+		relay::PersistedState restored{};
+		std::string err;
+		CHECK(relay::load_state_file(http_state_path.string(), restored, err) == relay::StateLoadResult::Loaded);
+		CHECK(restored.panic == true);
+		CHECK(std::fabs(restored.config.confidence - 0.48f) < 0.005f);
+		CHECK(restored.config.coast_ms == 3100);
+		CHECK(restored.config.mask_type == relay::MaskStyle::Pixelate);
+
+		relay::PipelineConfig pcfg2{};
+		pcfg2.nominal_fps = 30.0f;
+		pcfg2.initial_live = restored.config;
+		pcfg2.initial_panic = restored.panic;
+		pcfg2.state_file_path = http_state_path.string();
+		relay::RelayPipeline pipe2(pcfg2, mock_detector, "Mock");
+		CHECK(pipe2.is_panic());
+		CHECK(pipe2.snapshot_telemetry().status_label == "PANIC");
+		CHECK(pipe2.live_config().coast_ms == 3100);
+	}
+
+	// 5e. ffprobe retry logic: portrait 1080x1920 & 720p60 recovery, bounded backoff, exhaustion & cancel.
+	{
+		relay::FfmpegConfig fcfg{};
+		fcfg.input_url = "rtsp://127.0.0.1:8554/irl-raw";
+		relay::ProbeRetryOptions ropts{};
+		ropts.max_attempts = 5;
+		ropts.initial_backoff_ms = 200;
+		ropts.max_backoff_ms = 500;
+
+		// Portrait 1080x1920 succeeds on attempt 3 after 2 transient failures.
+		int call_count = 0;
+		std::vector<uint32_t> sleeps;
+		relay::StreamProbeResult res{};
+		std::string err;
+		uint32_t used = 0;
+		const bool ok_portrait = relay::probe_stream_with_retry(
+			fcfg, res, err, ropts,
+			[&](const relay::FfmpegConfig &, relay::StreamProbeResult &out, std::string &e) -> bool {
+				++call_count;
+				if (call_count < 3) {
+					e = "rtsp 404 stream not ready";
+					return false;
+				}
+				out.width = 1080;
+				out.height = 1920;
+				out.fps = 30.0;
+				out.has_audio = true;
+				return true;
+			},
+			[&](uint32_t ms) -> bool {
+				sleeps.push_back(ms);
+				return true;
+			},
+			&used);
+		CHECK(ok_portrait);
+		CHECK(used == 3);
+		CHECK(res.width == 1080 && res.height == 1920);
+		CHECK(std::fabs(res.fps - 30.0) < 0.01);
+		CHECK(sleeps.size() == 2 && sleeps[0] == 200 && sleeps[1] == 400);
+
+		// 720p60 succeeds on attempt 4 and respects max_backoff_ms cap (200 -> 400 -> 500).
+		call_count = 0;
+		sleeps.clear();
+		const bool ok_720p60 = relay::probe_stream_with_retry(
+			fcfg, res, err, ropts,
+			[&](const relay::FfmpegConfig &, relay::StreamProbeResult &out, std::string &e) -> bool {
+				++call_count;
+				if (call_count < 4) {
+					e = "transient probe fail";
+					return false;
+				}
+				out.width = 1280;
+				out.height = 720;
+				out.fps = 60.0;
+				return true;
+			},
+			[&](uint32_t ms) -> bool {
+				sleeps.push_back(ms);
+				return true;
+			},
+			&used);
+		CHECK(ok_720p60);
+		CHECK(used == 4);
+		CHECK(res.width == 1280 && res.height == 720 && std::fabs(res.fps - 60.0) < 0.01);
+		CHECK(sleeps.size() == 3 && sleeps[0] == 200 && sleeps[1] == 400 && sleeps[2] == 500);
+
+		// Cancellation via sleep_fn stops immediately after attempt 1.
+		call_count = 0;
+		const bool ok_cancel = relay::probe_stream_with_retry(
+			fcfg, res, err, ropts,
+			[&](const relay::FfmpegConfig &, relay::StreamProbeResult &, std::string &e) -> bool {
+				++call_count;
+				e = "offline";
+				return false;
+			},
+			[](uint32_t) -> bool { return false; }, &used);
+		CHECK(!ok_cancel);
+		CHECK(call_count == 1);
+		CHECK(used == 1);
+	}
+
+	fs::remove_all(tmp_dir, ec);
+}
+
+// =========================================================================
+// 6. Optional DBNet Text Blur (FrameMasker + RelayPipeline + HTTP Control)
 // =========================================================================
 void test_text_blur_integration()
 {
@@ -844,7 +1415,7 @@ void test_text_blur_integration()
 			text_mask.data[static_cast<size_t>(y) * 32u + static_cast<size_t>(x)] = 255;
 	}
 
-	// 5a. FrameMasker text mask union across all 4 styles (Solid, SolidCore, Pixelate, Blur).
+	// 6a. FrameMasker text mask union across all 4 styles (Solid, SolidCore, Pixelate, Blur).
 	{
 		relay::FrameMasker masker;
 		std::vector<TrackedFace> faces = {{0.25f, 0.25f, 0.20f, 0.25f, 0.0f, 0.0f}};
@@ -892,7 +1463,7 @@ void test_text_blur_integration()
 		}
 	}
 
-	// 5b. Default OFF: zero overhead (text detector never called) and no ModelErr even with empty text_model_path.
+	// 6b. Default OFF: zero overhead (text detector never called) and no ModelErr even with empty text_model_path.
 	{
 		std::atomic<int> text_calls{0};
 		auto mock_face = [](const uint8_t *, int, int, std::vector<FaceDetection> &, std::string &) -> bool {
@@ -954,7 +1525,7 @@ void test_text_blur_integration()
 		pipe.stop();
 	}
 
-	// 5c. Opt-in blur_text=true with missing text_model_path MUST fail closed with ModelErr,
+	// 6c. Opt-in blur_text=true with missing text_model_path MUST fail closed with ModelErr,
 	//     and toggling blur_text=false MUST recover cleanly to SAFE.
 	{
 		auto mock_face = [](const uint8_t *, int, int, std::vector<FaceDetection> &, std::string &) -> bool {
@@ -1008,7 +1579,7 @@ void test_text_blur_integration()
 		pipe.stop();
 	}
 
-	// 5e. Turning blur_text off and straight back on after a failed text model load
+	// 6e. Turning blur_text off and straight back on after a failed text model load
 	//     must still report MODEL_ERR (the worker may never observe the OFF state).
 	{
 		auto mock_face = [](const uint8_t *, int, int, std::vector<FaceDetection> &, std::string &) -> bool {
@@ -1044,7 +1615,7 @@ void test_text_blur_integration()
 		pipe.stop();
 	}
 
-	// 5f. A resolution change must not reuse the previous source's text mask on a
+	// 6f. A resolution change must not reuse the previous source's text mask on a
 	//     stride-skipped frame.
 	{
 		constexpr uint32_t W2 = 192;
@@ -1103,7 +1674,7 @@ void test_text_blur_integration()
 		pipe.stop();
 	}
 
-	// 5d. HTTP control API & UI expose text blur settings with default blur_text=false.
+	// 6d. HTTP control API & UI expose text blur settings with default blur_text=false.
 	{
 		auto mock_face = [](const uint8_t *, int, int, std::vector<FaceDetection> &, std::string &) -> bool {
 			return true;
@@ -1155,6 +1726,7 @@ int main()
 	test_relay_pipeline();
 	test_http_control();
 	test_ffmpeg_builders();
+	test_state_persistence_and_reconnect();
 	test_text_blur_integration();
 
 	if (g_failures == 0) {

@@ -44,7 +44,16 @@ enum class StatusFlag : uint32_t {
 	FailClosed = 1u << 2,
 	MotionTrip = 1u << 3,
 	ModelErr = 1u << 4,
+	Reconnecting = 1u << 5,
 };
+
+enum class StreamState : int {
+	Streaming = 0,
+	Waiting = 1,
+	Reconnecting = 2,
+};
+
+const char *stream_state_name(StreamState state);
 
 inline uint32_t operator|(StatusFlag a, StatusFlag b)
 {
@@ -97,8 +106,10 @@ struct PipelineConfig {
 	bool allow_subframerate_bracketing = true;
 	uint32_t stale_detection_ms = 1200;
 
-	// Initial live controls.
+	// Initial live controls & optional atomic state file persistence.
 	LiveConfig initial_live{};
+	bool initial_panic = false;
+	std::string state_file_path;
 };
 
 struct TelemetrySnapshot {
@@ -122,6 +133,13 @@ struct TelemetrySnapshot {
 	bool motion_trip = false;
 	bool model_err = false;
 	bool text_model_err = false;
+
+	StreamState stream_state = StreamState::Streaming;
+	std::string stream_state_label = "streaming";
+	bool reconnecting = false;
+	uint64_t reconnect_attempts = 0;
+	uint32_t next_retry_ms = 0;
+	std::string stream_error;
 
 	LiveConfig config{};
 };
@@ -162,12 +180,28 @@ public:
 	// Waits until the async worker has no pending or in-flight frame (useful for tests).
 	bool wait_for_idle(uint32_t timeout_ms = 2000);
 
+	// Updates nominal FPS (e.g. after ffprobe resolves stream geometry).
+	void set_nominal_fps(float fps);
+
+	// Resets per-stream LookaheadRing, FaceTracker, MotionTripwire, and queued
+	// detections between reconnect sessions without clearing panic_, live_config_,
+	// or the loaded ONNX Runtime detector session.
+	// If `new_nominal_fps > 0`, also updates nominal FPS for the next stream.
+	void reset_stream_state(float new_nominal_fps = 0.0f);
+
+	// Updates stream connection state reported by telemetry & HTTP dashboard.
+	void set_stream_state(StreamState state, uint64_t reconnect_attempts = 0, uint32_t next_retry_ms = 0,
+			      const std::string &stream_error = {});
+
 	// Atomic live runtime controls (safe to call from HTTP control thread).
 	void set_panic(bool enabled);
 	bool is_panic() const;
 
 	void update_live_config(const LiveConfig &cfg);
 	LiveConfig live_config() const;
+
+	// Atomically persists current panic + live_config to config_.state_file_path (if set).
+	bool persist_state(std::string *error_out = nullptr) const;
 
 	TelemetrySnapshot snapshot_telemetry() const;
 
@@ -187,6 +221,7 @@ private:
 	void worker_loop();
 	void configure_ring_for_resolution(uint32_t width, uint32_t height);
 	void drain_results(const LiveConfig &cfg);
+	void recompute_status_locked();
 	void update_telemetry(const LiveConfig &cfg, uint32_t face_count, uint32_t text_box_count, bool panic,
 			      bool fail_closed, bool motion_trip, bool model_err, bool text_model_err);
 
@@ -204,6 +239,7 @@ private:
 	std::atomic<uint32_t> worker_text_stride_{2};
 	mutable std::mutex config_mutex_;
 	LiveConfig live_config_{};
+	mutable std::mutex state_file_mutex_;
 
 	// Async detector worker state (single-slot newest-frame-wins queue).
 	std::thread worker_thread_;

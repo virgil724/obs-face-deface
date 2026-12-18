@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -76,6 +77,25 @@ bool parse_ffprobe_output(std::string_view output, StreamProbeResult &out);
 
 // Probes input stream metadata using ffprobe.
 bool probe_stream(const FfmpegConfig &cfg, StreamProbeResult &out, std::string &error);
+
+struct ProbeRetryOptions {
+	uint32_t max_attempts = 4;
+	uint32_t initial_backoff_ms = 250;
+	uint32_t max_backoff_ms = 2000;
+};
+
+using ProbeFn = std::function<bool(const FfmpegConfig &cfg, StreamProbeResult &out, std::string &error)>;
+using SleepFn = std::function<bool(uint32_t sleep_ms)>;
+
+// Probes input stream metadata with bounded exponential backoff retries.
+// If `sleep_fn` returns false, probing stops early (cancelled).
+bool probe_stream_with_retry(const FfmpegConfig &cfg, StreamProbeResult &out, std::string &error,
+			     const ProbeRetryOptions &retry_opts, ProbeFn probe_fn, SleepFn sleep_fn = nullptr,
+			     uint32_t *attempts_used = nullptr);
+
+bool probe_stream_with_retry(const FfmpegConfig &cfg, StreamProbeResult &out, std::string &error,
+			     const ProbeRetryOptions &retry_opts = {}, SleepFn sleep_fn = nullptr,
+			     uint32_t *attempts_used = nullptr);
 
 // Managed FFmpeg decoder + encoder subprocess pair.
 class FfmpegRunner {

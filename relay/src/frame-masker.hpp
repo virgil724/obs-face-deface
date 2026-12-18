@@ -91,6 +91,7 @@ private:
 	std::vector<uint8_t> roi_buf_;
 	std::vector<uint8_t> tmp_buf_;
 	std::vector<uint8_t> down_buf_;
+	std::vector<int32_t> col_acc_;
 };
 
 } // namespace relay

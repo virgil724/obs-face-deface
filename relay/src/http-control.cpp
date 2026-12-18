@@ -364,6 +364,11 @@ std::string build_status_json(const TelemetrySnapshot &t)
 	   << "\"motion_trip\":" << (t.motion_trip ? "true" : "false") << ","
 	   << "\"model_err\":" << (t.model_err ? "true" : "false") << ","
 	   << "\"text_model_err\":" << (t.text_model_err ? "true" : "false") << ","
+	   << "\"stream_state\":\"" << json_escape(t.stream_state_label) << "\","
+	   << "\"reconnecting\":" << (t.reconnecting ? "true" : "false") << ","
+	   << "\"reconnect_attempts\":" << t.reconnect_attempts << ","
+	   << "\"next_retry_ms\":" << t.next_retry_ms << ","
+	   << "\"stream_error\":\"" << json_escape(t.stream_error) << "\","
 	   << "\"fps\":" << fmt_float(t.fps, 1) << ","
 	   << "\"provider\":\"" << json_escape(t.active_provider) << "\","
 	   << "\"fallback_reason\":\"" << json_escape(t.fallback_reason) << "\","
@@ -380,13 +385,13 @@ std::string build_status_json(const TelemetrySnapshot &t)
 	return os.str();
 }
 
-const char *dashboard_html()
+const std::string &dashboard_html()
 {
-	return R"HTML(<!DOCTYPE html>
+	static const std::string html = std::string(R"HTML(<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>deface-relay 隱私防護控制台</title>
 <style>
 :root{--bg:#0d1117;--card:#161b22;--border:#2d333b;--text:#e6edf3;--muted:#8b949e;--safe:#238636;--warn:#d29922;--danger:#da3633;--accent:#2f81f7;}
@@ -398,12 +403,28 @@ h1{font-size:1.15rem;font-weight:700;letter-spacing:.02em;}
 .badge{padding:6px 12px;border-radius:999px;font-weight:700;font-size:.82rem;text-transform:uppercase;background:#30363d;white-space:nowrap;}
 .badge.SAFE{background:var(--safe);color:#fff;}
 .badge.PANIC{background:var(--danger);color:#fff;animation:pulse 1s infinite;}
-.badge.FAIL_CLOSED,.badge.MOTION_TRIP,.badge.MODEL_ERR{background:var(--warn);color:#111;}
+.badge.RECONNECTING,.badge.WAITING{background:var(--accent);color:#fff;animation:pulse 1.4s infinite;}
+.badge.FAIL_CLOSED,.badge.MOTION_TRIP,.badge.MODEL_ERR,.badge.AUTH{background:var(--warn);color:#111;}
 @keyframes pulse{0%,100%{opacity:1;}50%{opacity:.65;}}
-.panic-btn{width:100%;padding:22px 16px;margin-bottom:14px;border:2px solid #f85149;border-radius:14px;background:#3d1214;color:#fff;font-size:1.25rem;font-weight:800;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px;transition:transform .08s,background .15s;}
-.panic-btn:active{transform:scale(.98);}
+.stream-banner{margin-bottom:12px;padding:10px 12px;border-radius:10px;background:#13233a;border:1px solid var(--accent);font-size:.84rem;display:none;line-height:1.4;}
+.stream-banner strong{color:#79c0ff;}
+.panic-btn{position:relative;overflow:hidden;width:100%;padding:22px 16px;margin-bottom:14px;border:2px solid #f85149;border-radius:14px;background:#3d1214;color:#fff;font-size:1.25rem;font-weight:800;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px;transition:transform .08s,background .15s;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:manipulation;}
+.panic-btn:active{transform:scale(.99);}
 .panic-btn.active{background:var(--danger);border-color:#ff7b72;box-shadow:0 0 24px rgba(218,54,51,.55);}
-.panic-sub{font-size:.82rem;font-weight:500;opacity:.9;}
+.panic-btn.busy{opacity:.85;cursor:wait;}
+.panic-btn .panic-label{position:relative;z-index:1;pointer-events:none;}
+.panic-sub{font-size:.82rem;font-weight:500;opacity:.92;}
+.panic-btn .panic-progress{position:absolute;left:0;top:0;bottom:0;width:100%;background:rgba(35,134,54,.82);transform:scaleX(0);transform-origin:left center;pointer-events:none;z-index:0;}
+.auth-card{background:#1c2128;border:1px solid var(--warn);border-radius:12px;padding:14px;margin-bottom:14px;display:none;}
+.auth-card h2{font-size:.95rem;color:#f0c674;margin-bottom:6px;}
+.auth-card p{font-size:.82rem;color:var(--muted);margin-bottom:10px;line-height:1.45;}
+.auth-form{display:flex;gap:8px;}
+.auth-form input{flex:1;min-width:0;padding:10px 12px;border-radius:8px;background:#0d1117;color:var(--text);border:1px solid var(--border);font-size:.95rem;}
+.auth-form button{padding:10px 14px;border-radius:8px;border:none;background:var(--accent);color:#fff;font-weight:700;font-size:.9rem;cursor:pointer;white-space:nowrap;}
+.auth-err{margin-top:8px;font-size:.8rem;color:#ff7b72;display:none;}
+.degrade{margin-bottom:12px;padding:12px;border-radius:10px;background:#2d2208;border:1px solid var(--warn);color:#f5d57a;font-size:.84rem;line-height:1.45;display:none;word-break:break-word;}
+.degrade-title{font-weight:700;margin-bottom:4px;color:#ffd866;}
+.degrade-item{margin-top:2px;}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:14px;}
 .stat{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:10px;text-align:center;}
 .stat .k{font-size:.72rem;color:var(--muted);margin-bottom:3px;}
@@ -412,13 +433,21 @@ h1{font-size:1.15rem;font-weight:700;letter-spacing:.02em;}
 .card h2{font-size:.92rem;color:var(--muted);margin-bottom:12px;font-weight:600;}
 .ctrl{margin-bottom:12px;}
 .ctrl:last-child{margin-bottom:0;}
-.ctrl-head{display:flex;justify-content:space-between;font-size:.88rem;margin-bottom:5px;}
+.ctrl-head{display:flex;justify-content:space-between;font-size:.88rem;margin-bottom:5px;gap:8px;}
 .ctrl-val{color:var(--accent);font-weight:700;font-variant-numeric:tabular-nums;}
 input[type=range]{width:100%;height:28px;accent-color:var(--accent);}
 select{width:100%;padding:10px;border-radius:8px;background:#0d1117;color:var(--text);border:1px solid var(--border);font-size:.95rem;}
-.toggle-row{display:flex;align-items:center;justify-content:space-between;padding-top:4px;}
+.toggle-row{display:flex;align-items:center;justify-content:space-between;padding-top:4px;gap:8px;}
 .toggle-row input{width:24px;height:24px;accent-color:var(--accent);}
-.err{margin-top:8px;padding:10px;border-radius:8px;background:#3d1214;border:1px solid var(--danger);font-size:.82rem;display:none;word-break:break-word;}
+details.adv-card summary{list-style:none;cursor:pointer;display:flex;align-items:center;justify-content:space-between;font-size:.92rem;color:var(--muted);font-weight:600;}
+details.adv-card summary::-webkit-details-marker{display:none;}
+details.adv-card summary::after{content:"▸";font-size:1rem;transition:transform .15s;}
+details.adv-card[open] summary::after{transform:rotate(90deg);}
+.adv-body{margin-top:12px;}
+.err{margin-top:8px;padding:10px 12px;border-radius:8px;background:#3d1214;border:1px solid var(--danger);font-size:.82rem;display:none;word-break:break-word;line-height:1.4;}
+.err-client{background:#3a1d0d;border-color:#f0883e;color:#ffd7b5;}
+.err-row{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;}
+.err-dismiss{background:none;border:1px solid rgba(255,255,255,.28);color:inherit;border-radius:6px;padding:2px 8px;font-size:.76rem;cursor:pointer;white-space:nowrap;}
 </style>
 </head>
 <body>
@@ -427,10 +456,28 @@ select{width:100%;padding:10px;border-radius:8px;background:#0d1117;color:var(--
   <div id="badge" class="badge">CONNECTING</div>
 </header>
 
-<button id="panicBtn" class="panic-btn" type="button">
-  <span id="panicTitle">緊急全黑 PANIC BLACKOUT</span>
-  <span id="panicSub" class="panic-sub">點擊立即全畫面遮蔽 / Tap for instant blackout</span>
+<div id="streamBanner" class="stream-banner"></div>
+
+<section id="authCard" class="auth-card" aria-live="polite">
+  <h2>需要存取權杖 / Access Token Required</h2>
+  <p>請輸入啟動參數 --http-token 設定的權杖（僅存於本次瀏覽器工作階段，不會保留在網址）。<br>Enter the relay access token (stored in this session only, never kept in the URL).</p>
+  <form id="authForm" class="auth-form">
+    <input id="tokenInput" type="password" autocomplete="off" placeholder="輸入權杖 / Token" aria-label="Access token">
+    <button type="submit">連線 / Connect</button>
+  </form>
+  <div id="authErr" class="auth-err"></div>
+</section>
+
+<button id="panicBtn" class="panic-btn" type="button" aria-pressed="false">
+  <span id="panicProgress" class="panic-progress" aria-hidden="true"></span>
+  <span id="panicTitle" class="panic-label">緊急全黑 PANIC BLACKOUT</span>
+  <span id="panicSub" class="panic-sub panic-label">點擊立即全畫面遮蔽 / Tap for instant blackout</span>
 </button>
+
+<div id="degradeBanner" class="degrade" role="status" aria-live="polite">
+  <div class="degrade-title">效能降級警告 / Pipeline Degradation Warning</div>
+  <div id="degradeList"></div>
+</div>
 
 <div class="grid">
   <div class="stat"><div class="k">FPS</div><div id="vFps" class="v">--</div></div>
@@ -494,55 +541,320 @@ select{width:100%;padding:10px;border-radius:8px;background:#0d1117;color:var(--
   </div>
 </div>
 
-<div id="errBox" class="err"></div>
+<details id="advSection" class="card adv-card">
+  <summary>進階遮罩設定 / Advanced Mask Settings</summary>
+  <div class="adv-body">
+    <div class="ctrl">
+      <div class="ctrl-head"><span>遮罩強度 / Mask Strength</span><span id="lStrength" class="ctrl-val">1.00</span></div>
+      <input id="cStrength" type="range" min="0.20" max="3.00" step="0.05" value="1.00">
+    </div>
+    <div class="ctrl">
+      <div class="ctrl-head"><span>遮罩維持時間 / Hold Duration (ms)</span><span id="lHold" class="ctrl-val">500</span></div>
+      <input id="cHold" type="range" min="0" max="3000" step="50" value="500">
+    </div>
+  </div>
+</details>
 
-<script>
-const params = new URLSearchParams(window.location.search);
-const token = params.get('token') || '';
-const headers = token ? {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'} : {'Content-Type': 'application/json'};
+<div id="clientErrBox" class="err err-client" role="alert">
+  <div class="err-row">
+    <span id="clientErrText"></span>
+    <button id="clientErrDismiss" class="err-dismiss" type="button">關閉 / Dismiss</button>
+  </div>
+</div>
+<div id="serverErrBox" class="err" role="status"></div>
+)HTML") + R"HTML(<script>
+const TOKEN_KEY = 'deface_relay_token';
+const HOLD_RESUME_MS = 1500;
+
+function readStorage(key){
+  try{ return window.sessionStorage.getItem(key) || ''; }catch(_){ return ''; }
+}
+function writeStorage(key, val){
+  try{
+    if(val) window.sessionStorage.setItem(key, val);
+    else window.sessionStorage.removeItem(key);
+  }catch(_){}
+}
+
+let authToken = (function initToken(){
+  const params = new URLSearchParams(window.location.search);
+  const urlToken = params.get('token');
+  if(urlToken !== null){
+    const cleaned = urlToken.trim();
+    if(cleaned) writeStorage(TOKEN_KEY, cleaned);
+    params.delete('token');
+    const qs = params.toString();
+    const nextUrl = window.location.pathname + (qs ? '?' + qs : '') + window.location.hash;
+    try{ window.history.replaceState(null, '', nextUrl); }catch(_){}
+    if(cleaned) return cleaned;
+  }
+  return readStorage(TOKEN_KEY);
+})();
+
+let authRequired = false;
 let panicState = false;
-let editing = false;
+let panicInFlight = false;
+let panicRev = 0;
+let pollInFlight = false;
+let lastMissedDeadlines = 0;
+
+let holdActive = false;
+let holdPointerId = null;
+let holdStartMs = 0;
+let holdRafId = 0;
+let holdTimeoutId = 0;
+let suppressNextClick = false;
+
+const editingControls = new Set();
+const savingControls = new Set();
+
+function buildHeaders(){
+  const h = {'Content-Type': 'application/json'};
+  if(authToken) h['Authorization'] = 'Bearer ' + authToken;
+  return h;
+}
+
+function showAuthPrompt(showErrMsg){
+  authRequired = true;
+  const card = document.getElementById('authCard');
+  const errEl = document.getElementById('authErr');
+  card.style.display = 'block';
+  if(showErrMsg){
+    errEl.textContent = '存取權杖無效或已過期，請重新輸入。 / Invalid token, please try again.';
+    errEl.style.display = 'block';
+  } else {
+    errEl.style.display = 'none';
+  }
+  const b = document.getElementById('badge');
+  b.textContent = 'AUTH';
+  b.className = 'badge AUTH';
+}
+
+function hideAuthPrompt(){
+  authRequired = false;
+  document.getElementById('authCard').style.display = 'none';
+  document.getElementById('authErr').style.display = 'none';
+}
 
 async function api(path, method='GET', body=null){
-  const opt = {method, headers};
+  const opt = {method, headers: buildHeaders()};
   if(body !== null) opt.body = JSON.stringify(body);
   const res = await fetch(path, opt);
-  if(!res.ok) throw new Error('HTTP ' + res.status);
+  if(res.status === 401){
+    const hadToken = !!authToken;
+    showAuthPrompt(hadToken);
+    const err = new Error('HTTP 401');
+    err.status = 401;
+    throw err;
+  }
+  if(!res.ok){
+    const err = new Error('HTTP ' + res.status);
+    err.status = res.status;
+    throw err;
+  }
   return res.json();
+}
+
+function showClientErr(msg){
+  const box = document.getElementById('clientErrBox');
+  if(!msg){ box.style.display = 'none'; return; }
+  document.getElementById('clientErrText').textContent = msg;
+  box.style.display = 'block';
+}
+
+function showServerErr(msg){
+  const box = document.getElementById('serverErrBox');
+  if(!msg){ box.style.display = 'none'; return; }
+  box.textContent = msg;
+  box.style.display = 'block';
+}
+
+document.getElementById('clientErrDismiss').addEventListener('click', ()=>{
+  showClientErr('');
+});
+
+document.getElementById('authForm').addEventListener('submit', async (e)=>{
+  e.preventDefault();
+  const input = document.getElementById('tokenInput');
+  const entered = input.value.trim();
+  if(!entered){
+    showAuthPrompt(true);
+    return;
+  }
+  authToken = entered;
+  writeStorage(TOKEN_KEY, authToken);
+  input.value = '';
+  authRequired = false;
+  await poll();
+});
+
+function setHoldProgress(ratio){
+  const clamped = Math.max(0, Math.min(1, ratio));
+  const bar = document.getElementById('panicProgress');
+  bar.style.transform = 'scaleX(' + clamped.toFixed(4) + ')';
+  document.getElementById('panicBtn').dataset.holdProgress = clamped.toFixed(2);
+}
+
+function cancelHold(resetSub){
+  if(holdRafId){ cancelAnimationFrame(holdRafId); holdRafId = 0; }
+  if(holdTimeoutId){ clearTimeout(holdTimeoutId); holdTimeoutId = 0; }
+  const btn = document.getElementById('panicBtn');
+  if(holdPointerId !== null){
+    try{ if(btn.hasPointerCapture && btn.hasPointerCapture(holdPointerId)) btn.releasePointerCapture(holdPointerId); }catch(_){}
+  }
+  holdActive = false;
+  holdPointerId = null;
+  setHoldProgress(0);
+  if(resetSub && !panicInFlight) updatePanicUI(panicState);
 }
 
 function updatePanicUI(on){
   panicState = !!on;
   const btn = document.getElementById('panicBtn');
   btn.classList.toggle('active', panicState);
-  document.getElementById('panicTitle').textContent = panicState ? '已啟動緊急全黑 — PANIC ON' : '緊急全黑 PANIC BLACKOUT';
-  document.getElementById('panicSub').textContent = panicState ? '再次點擊恢復畫面 / Tap again to resume' : '點擊立即全畫面遮蔽 / Tap for instant blackout';
+  btn.classList.toggle('busy', panicInFlight);
+  btn.setAttribute('aria-pressed', panicState ? 'true' : 'false');
+  document.getElementById('panicTitle').textContent = panicState
+    ? '已啟動緊急全黑 — PANIC ON'
+    : '緊急全黑 PANIC BLACKOUT';
+  if(!holdActive){
+    document.getElementById('panicSub').textContent = panicState
+      ? '長按 1.5 秒恢復畫面（防止誤觸） / Hold 1.5s to resume'
+      : '點擊立即全畫面遮蔽 / Tap for instant blackout';
+  }
 }
 
-document.getElementById('panicBtn').addEventListener('click', async ()=>{
+async function sendPanic(enabled){
+  if(panicInFlight) return;
+  panicInFlight = true;
+  panicRev += 1;
+  const btn = document.getElementById('panicBtn');
+  btn.classList.add('busy');
   try{
-    const d = await api('/api/panic', 'POST', {enabled: !panicState});
+    const d = await api('/api/panic', 'POST', {enabled: !!enabled});
+    panicRev += 1;
+    showClientErr('');
     updatePanicUI(d.panic);
+    const b = document.getElementById('badge');
+    if(d.panic){
+      b.textContent = 'PANIC';
+      b.className = 'badge PANIC';
+    }
+  }catch(e){
+    if(e.status !== 401){
+      showClientErr('緊急全黑切換失敗 / Panic request failed: ' + e.message);
+    }
+  }finally{
+    panicInFlight = false;
+    btn.classList.remove('busy');
+    updatePanicUI(panicState);
     poll();
-  }catch(e){ showErr(e.message); }
+  }
+}
+
+function tickHold(){
+  if(!holdActive) return;
+  const elapsed = performance.now() - holdStartMs;
+  const ratio = elapsed / HOLD_RESUME_MS;
+  setHoldProgress(ratio);
+  const rem = Math.max(0, (HOLD_RESUME_MS - elapsed) / 1000).toFixed(1);
+  document.getElementById('panicSub').textContent =
+    '持續按住以恢復畫面 (' + rem + 's) / Keep holding to resume (' + rem + 's)';
+  if(elapsed >= HOLD_RESUME_MS){
+    completeHold();
+    return;
+  }
+  holdRafId = requestAnimationFrame(tickHold);
+}
+
+function completeHold(){
+  if(!holdActive) return;
+  cancelHold(false);
+  suppressNextClick = true;
+  sendPanic(false);
+}
+
+const panicBtn = document.getElementById('panicBtn');
+panicBtn.addEventListener('contextmenu', (e)=>{ e.preventDefault(); });
+
+panicBtn.addEventListener('pointerdown', (e)=>{
+  if(e.button && e.button !== 0) return;
+  // A stale suppression flag (hold ended without a click) must never swallow
+  // the next tap that activates Panic Blackout.
+  suppressNextClick = false;
+  if(panicInFlight || authRequired) return;
+  if(!panicState) return;
+  suppressNextClick = true;
+  holdActive = true;
+  holdPointerId = e.pointerId;
+  holdStartMs = performance.now();
+  try{ if(panicBtn.setPointerCapture) panicBtn.setPointerCapture(e.pointerId); }catch(_){}
+  setHoldProgress(0);
+  holdRafId = requestAnimationFrame(tickHold);
+  holdTimeoutId = setTimeout(completeHold, HOLD_RESUME_MS + 20);
 });
+
+panicBtn.addEventListener('pointerup', ()=>{
+  if(holdActive) cancelHold(true);
+});
+panicBtn.addEventListener('pointercancel', ()=>{
+  if(holdActive) cancelHold(true);
+});
+panicBtn.addEventListener('lostpointercapture', ()=>{
+  if(holdActive) cancelHold(true);
+});
+panicBtn.addEventListener('blur', ()=>{
+  if(holdActive) cancelHold(true);
+});
+
+panicBtn.addEventListener('click', ()=>{
+  if(suppressNextClick){
+    suppressNextClick = false;
+    return;
+  }
+  if(panicInFlight || authRequired) return;
+  if(!panicState){
+    sendPanic(true);
+  }
+});
+
+function updateControlLabel(id, val){
+  if(id==='cConf') document.getElementById('lConf').textContent = Number(val).toFixed(2);
+  if(id==='cScale') document.getElementById('lScale').textContent = Number(val).toFixed(2);
+  if(id==='cCoast') document.getElementById('lCoast').textContent = String(val);
+  if(id==='cDamp') document.getElementById('lDamp').textContent = Number(val).toFixed(2);
+  if(id==='cTextThr') document.getElementById('lTextThr').textContent = Number(val).toFixed(2);
+  if(id==='cTextPad') document.getElementById('lTextPad').textContent = Number(val).toFixed(2);
+  if(id==='cTextStride') document.getElementById('lTextStride').textContent = String(val);
+  if(id==='cStrength') document.getElementById('lStrength').textContent = Number(val).toFixed(2);
+  if(id==='cHold') document.getElementById('lHold').textContent = String(val);
+}
 
 function bindControl(id, fn){
   const el = document.getElementById(id);
-  el.addEventListener('pointerdown', ()=>{ editing = true; });
-  el.addEventListener('pointerup', ()=>{ editing = false; });
-  el.addEventListener('change', async ()=>{
-    editing = false;
-    try{ await fn(el); }catch(e){ showErr(e.message); }
-  });
+  const startEdit = ()=>{ editingControls.add(id); };
+  const stopEdit = ()=>{ editingControls.delete(id); };
+  el.addEventListener('pointerdown', startEdit);
+  el.addEventListener('pointerup', stopEdit);
+  el.addEventListener('pointercancel', stopEdit);
+  el.addEventListener('lostpointercapture', stopEdit);
+  el.addEventListener('blur', stopEdit);
   el.addEventListener('input', ()=>{
-    if(id==='cConf') document.getElementById('lConf').textContent = Number(el.value).toFixed(2);
-    if(id==='cScale') document.getElementById('lScale').textContent = Number(el.value).toFixed(2);
-    if(id==='cCoast') document.getElementById('lCoast').textContent = el.value;
-    if(id==='cDamp') document.getElementById('lDamp').textContent = Number(el.value).toFixed(2);
-    if(id==='cTextThr') document.getElementById('lTextThr').textContent = Number(el.value).toFixed(2);
-    if(id==='cTextPad') document.getElementById('lTextPad').textContent = Number(el.value).toFixed(2);
-    if(id==='cTextStride') document.getElementById('lTextStride').textContent = el.value;
+    updateControlLabel(id, el.value);
+  });
+  el.addEventListener('change', async ()=>{
+    editingControls.delete(id);
+    savingControls.add(id);
+    try{
+      await fn(el);
+      showClientErr('');
+    }catch(e){
+      if(e.status !== 401){
+        showClientErr('設定儲存失敗 / Failed to save setting: ' + e.message);
+      }
+    }finally{
+      savingControls.delete(id);
+    }
   });
 }
 
@@ -556,52 +868,111 @@ bindControl('cBlurText', el => api('/api/config', 'POST', {blur_text: el.checked
 bindControl('cTextThr', el => api('/api/config', 'POST', {text_threshold: parseFloat(el.value)}));
 bindControl('cTextPad', el => api('/api/config', 'POST', {text_mask_padding: parseFloat(el.value)}));
 bindControl('cTextStride', el => api('/api/config', 'POST', {text_stride: parseInt(el.value, 10)}));
+bindControl('cStrength', el => api('/api/config', 'POST', {strength: parseFloat(el.value)}));
+bindControl('cHold', el => api('/api/config', 'POST', {hold_ms: parseInt(el.value, 10)}));
 
-function showErr(msg){
-  const box = document.getElementById('errBox');
-  if(!msg){ box.style.display='none'; return; }
-  box.textContent = msg;
-  box.style.display = 'block';
+function updateDegradationBanner(s){
+  const banner = document.getElementById('degradeBanner');
+  const list = document.getElementById('degradeList');
+  const items = [];
+  const fb = (s.fallback_reason || '').trim();
+  if(fb){
+    items.push('GPU 降級為備援模式 / GPU Fallback: ' + fb);
+  }
+  const missed = Number(s.missed_deadlines) || 0;
+  if(missed > 0){
+    const delta = missed > lastMissedDeadlines ? (missed - lastMissedDeadlines) : 0;
+    const deltaText = delta > 0 ? ' (+' + delta + ')' : '';
+    items.push('處理逾時 / Missed Deadlines: ' + missed + deltaText + ' 幀超過即時處理時限 / frames exceeded deadline');
+  }
+  lastMissedDeadlines = missed;
+  list.textContent = '';
+  if(items.length === 0){
+    banner.style.display = 'none';
+    return;
+  }
+  for(const text of items){
+    const div = document.createElement('div');
+    div.className = 'degrade-item';
+    div.textContent = text;
+    list.appendChild(div);
+  }
+  banner.style.display = 'block';
+}
+
+function syncControl(id, value){
+  if(editingControls.has(id) || savingControls.has(id)) return;
+  const el = document.getElementById(id);
+  if(el.type === 'checkbox'){
+    el.checked = !!value;
+  } else {
+    el.value = value;
+    updateControlLabel(id, value);
+  }
+}
+
+function updateStreamBanner(s){
+  const el = document.getElementById('streamBanner');
+  if(!s || !s.reconnecting){ el.style.display='none'; return; }
+  const isWaiting = s.stream_state === 'waiting';
+  const title = isWaiting ? '等待訊號輸入 / Waiting for ingest' : '串流斷線重連中 / Reconnecting stream';
+  const attempt = s.reconnect_attempts ? (' (#' + s.reconnect_attempts + (s.next_retry_ms ? ', ' + (s.next_retry_ms/1000).toFixed(1) + 's' : '') + ')') : '';
+  const detail = s.stream_error ? (' — ' + s.stream_error) : '';
+  el.textContent = '';
+  const strong = document.createElement('strong');
+  strong.textContent = title + attempt;
+  el.appendChild(strong);
+  el.appendChild(document.createTextNode(' · 控制面板與緊急全黑仍保持有效 / Controls & Panic remain active' + detail));
+  el.style.display = 'block';
 }
 
 async function poll(){
+  if(pollInFlight || authRequired) return;
+  pollInFlight = true;
+  const revBefore = panicRev;
   try{
     const s = await api('/api/status');
+    hideAuthPrompt();
+    const canSyncPanic = (!panicInFlight && revBefore === panicRev);
     const b = document.getElementById('badge');
-    b.textContent = s.status;
-    b.className = 'badge ' + s.status;
-    updatePanicUI(s.panic);
+    if(canSyncPanic){
+      b.textContent = s.status;
+      b.className = 'badge ' + s.status;
+      updatePanicUI(s.panic);
+    }
+    updateStreamBanner(s);
     document.getElementById('vFps').textContent = Number(s.fps).toFixed(1);
     document.getElementById('vProv').textContent = s.provider || 'None';
     document.getElementById('vInf').textContent = Number(s.inference_ms).toFixed(1) + 'ms';
     document.getElementById('vFaces').textContent = s.face_count;
     document.getElementById('vDelay').textContent = Math.round(s.delay_ms) + 'ms';
     document.getElementById('vFrames').textContent = s.frames_processed;
-    if(!editing && s.config){
-      document.getElementById('cMask').value = s.config.mask_type;
-      document.getElementById('cConf').value = s.config.confidence;
-      document.getElementById('lConf').textContent = Number(s.config.confidence).toFixed(2);
-      document.getElementById('cScale').value = s.config.mask_scale;
-      document.getElementById('lScale').textContent = Number(s.config.mask_scale).toFixed(2);
-      document.getElementById('cCoast').value = s.config.coast_ms;
-      document.getElementById('lCoast').textContent = s.config.coast_ms;
-      document.getElementById('cDamp').value = s.config.coast_damping;
-      document.getElementById('lDamp').textContent = Number(s.config.coast_damping).toFixed(2);
-      document.getElementById('cMotion').checked = !!s.config.motion_tripwire;
-      document.getElementById('cBlurText').checked = !!s.config.blur_text;
-      document.getElementById('cTextThr').value = s.config.text_threshold;
-      document.getElementById('lTextThr').textContent = Number(s.config.text_threshold).toFixed(2);
-      document.getElementById('cTextPad').value = s.config.text_mask_padding;
-      document.getElementById('lTextPad').textContent = Number(s.config.text_mask_padding).toFixed(2);
-      document.getElementById('cTextStride').value = s.config.text_stride;
-      document.getElementById('lTextStride').textContent = s.config.text_stride;
+    updateDegradationBanner(s);
+    if(s.config){
+      syncControl('cMask', s.config.mask_type);
+      syncControl('cConf', s.config.confidence);
+      syncControl('cScale', s.config.mask_scale);
+      syncControl('cCoast', s.config.coast_ms);
+      syncControl('cDamp', s.config.coast_damping);
+      syncControl('cMotion', s.config.motion_tripwire);
+      syncControl('cBlurText', s.config.blur_text);
+      syncControl('cTextThr', s.config.text_threshold);
+      syncControl('cTextPad', s.config.text_mask_padding);
+      syncControl('cTextStride', s.config.text_stride);
+      syncControl('cStrength', s.config.strength);
+      syncControl('cHold', s.config.hold_ms);
     }
-    showErr(s.last_error || '');
+    showServerErr(s.last_error || '');
   }catch(e){
-    const b = document.getElementById('badge');
-    b.textContent = 'OFFLINE';
-    b.className = 'badge FAIL_CLOSED';
-    showErr('連線失敗: ' + e.message);
+    document.getElementById('streamBanner').style.display = 'none';
+    if(e.status !== 401){
+      const b = document.getElementById('badge');
+      b.textContent = 'OFFLINE';
+      b.className = 'badge FAIL_CLOSED';
+      showServerErr('連線失敗 / Connection failed: ' + e.message);
+    }
+  }finally{
+    pollInFlight = false;
   }
 }
 
@@ -611,6 +982,7 @@ setInterval(poll, 1000);
 </body>
 </html>
 )HTML";
+	return html;
 }
 
 bool send_all(NativeSocket s, const std::string &data)
@@ -887,6 +1259,14 @@ void HttpControlServer::handle_client(intptr_t raw_fd)
 		return;
 	}
 
+	// Serve the static HTML shell on GET / so mobile browsers can render the
+	// inline token prompt when --http-token is configured. All /api/* endpoints
+	// remain strictly protected below.
+	if (method == "GET" && (path == "/" || path == "/index.html")) {
+		send_http_response(client, 200, "OK", "text/html; charset=utf-8", dashboard_html());
+		return;
+	}
+
 	// Strict token check when --http-token is configured.
 	if (!config_.auth_token.empty()) {
 		bool authorized = false;
@@ -913,10 +1293,6 @@ void HttpControlServer::handle_client(intptr_t raw_fd)
 	}
 
 	// Route dispatch.
-	if (method == "GET" && (path == "/" || path == "/index.html")) {
-		send_http_response(client, 200, "OK", "text/html; charset=utf-8", dashboard_html());
-		return;
-	}
 
 	if (method == "GET" && path == "/api/status") {
 		const TelemetrySnapshot snap = pipeline_.snapshot_telemetry();

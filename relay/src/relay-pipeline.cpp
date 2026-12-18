@@ -1,7 +1,9 @@
 #include "relay-pipeline.hpp"
+#include "relay-state.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace relay {
@@ -35,6 +37,19 @@ void merge_detection_union(std::vector<TrackedFace> &out, std::vector<BoxCluster
 
 } // namespace
 
+const char *stream_state_name(StreamState state)
+{
+	switch (state) {
+	case StreamState::Waiting:
+		return "waiting";
+	case StreamState::Reconnecting:
+		return "reconnecting";
+	case StreamState::Streaming:
+	default:
+		return "streaming";
+	}
+}
+
 RelayPipeline::RelayPipeline(const PipelineConfig &config, CustomDetectorFn custom_detector,
 			     std::string custom_provider_name, CustomTextDetectorFn custom_text_detector)
 	: config_(config),
@@ -51,6 +66,7 @@ RelayPipeline::RelayPipeline(const PipelineConfig &config, CustomDetectorFn cust
 
 	live_config_ = sanitize_live_config(config_.initial_live);
 	worker_confidence_.store(live_config_.confidence, std::memory_order_relaxed);
+	panic_.store(config_.initial_panic, std::memory_order_relaxed);
 	worker_blur_text_.store(live_config_.blur_text, std::memory_order_relaxed);
 	worker_text_threshold_.store(live_config_.text_threshold, std::memory_order_relaxed);
 	worker_text_mask_padding_.store(live_config_.text_mask_padding, std::memory_order_relaxed);
@@ -68,6 +84,8 @@ RelayPipeline::RelayPipeline(const PipelineConfig &config, CustomDetectorFn cust
 	motion_tripwire_.configure(mt_cfg);
 
 	telemetry_.config = live_config_;
+	telemetry_.panic = config_.initial_panic;
+	recompute_status_locked();
 }
 
 RelayPipeline::~RelayPipeline()
@@ -221,6 +239,7 @@ void RelayPipeline::worker_loop()
 		telemetry_.last_error = combined_err;
 		telemetry_.model_err = any_model_err;
 		telemetry_.text_model_err = text_err_now;
+		recompute_status_locked();
 	}
 
 	model_error_.store(!face_init_ok, std::memory_order_release);
@@ -642,27 +661,81 @@ bool RelayPipeline::wait_for_idle(uint32_t timeout_ms)
 				 [this]() { return (!has_pending_ && !worker_busy_ && !text_reload_requested_) || stopping_; });
 }
 
+void RelayPipeline::set_nominal_fps(float fps)
+{
+	if (std::isfinite(fps) && fps > 0.0f)
+		config_.nominal_fps = std::clamp(fps, 1.0f, 240.0f);
+}
+
+void RelayPipeline::reset_stream_state(float new_nominal_fps)
+{
+	if (new_nominal_fps > 0.0f)
+		set_nominal_fps(new_nominal_fps);
+
+	// Bump generation so any in-flight async detection from the previous stream is ignored.
+	++generation_;
+	{
+		std::lock_guard<std::mutex> lock(worker_mutex_);
+		has_pending_ = false;
+		pending_ = PendingFrame{};
+		results_queue_.clear();
+	}
+
+	// Clearing the ring and frame dimensions guarantees strict fail-closed lookahead
+	// warmup on the very first frames of a reconnected stream, even at the same resolution.
+	ring_.clear();
+	frame_width_ = 0;
+	frame_height_ = 0;
+	ring_frames_.clear();
+	tracker_.reset();
+	text_hold_.reset();
+	motion_tripwire_.reset();
+	has_ever_detected_ = false;
+	last_detection_capture_ns_ = 0;
+	fps_window_frames_ = 0;
+	measured_fps_ = 0.0;
+
+	{
+		std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+		telemetry_.fps = 0.0;
+		telemetry_.face_count = 0;
+		telemetry_.text_box_count = 0;
+		telemetry_.fail_closed = true;
+		telemetry_.motion_trip = false;
+		recompute_status_locked();
+	}
+}
+
+void RelayPipeline::set_stream_state(StreamState state, uint64_t reconnect_attempts, uint32_t next_retry_ms,
+				     const std::string &stream_error)
+{
+	std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+	telemetry_.stream_state = state;
+	telemetry_.stream_state_label = stream_state_name(state);
+	telemetry_.reconnecting = (state != StreamState::Streaming);
+	telemetry_.reconnect_attempts = reconnect_attempts;
+	telemetry_.next_retry_ms = next_retry_ms;
+	telemetry_.stream_error = stream_error;
+	if (state != StreamState::Streaming) {
+		telemetry_.fps = 0.0;
+		telemetry_.face_count = 0;
+		telemetry_.text_box_count = 0;
+	}
+	recompute_status_locked();
+}
+
 void RelayPipeline::set_panic(bool enabled)
 {
 	panic_.store(enabled, std::memory_order_release);
-	std::lock_guard<std::mutex> tlock(telemetry_mutex_);
-	telemetry_.panic = enabled;
-	if (enabled) {
-		telemetry_.status_flags |= static_cast<uint32_t>(StatusFlag::Panic);
-		telemetry_.status_flags &= ~static_cast<uint32_t>(StatusFlag::Safe);
-		telemetry_.status_label = "PANIC";
-	} else {
-		telemetry_.status_flags &= ~static_cast<uint32_t>(StatusFlag::Panic);
-		if (telemetry_.model_err)
-			telemetry_.status_label = "MODEL_ERR";
-		else if (telemetry_.motion_trip)
-			telemetry_.status_label = "MOTION_TRIP";
-		else if (telemetry_.fail_closed)
-			telemetry_.status_label = "FAIL_CLOSED";
-		else {
-			telemetry_.status_flags |= static_cast<uint32_t>(StatusFlag::Safe);
-			telemetry_.status_label = "SAFE";
-		}
+	{
+		std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+		telemetry_.panic = enabled;
+		recompute_status_locked();
+	}
+	std::string err;
+	if (!config_.state_file_path.empty() && !persist_state(&err)) {
+		std::fprintf(stderr, "[deface-relay] Warning: failed to persist panic state to '%s': %s\n",
+			     config_.state_file_path.c_str(), err.c_str());
 	}
 }
 
@@ -702,6 +775,12 @@ void RelayPipeline::update_live_config(const LiveConfig &cfg)
 			telemetry_.text_model_err = false;
 			telemetry_.model_err = model_error_.load(std::memory_order_acquire);
 		}
+		recompute_status_locked();
+	}
+	std::string err;
+	if (!config_.state_file_path.empty() && !persist_state(&err)) {
+		std::fprintf(stderr, "[deface-relay] Warning: failed to persist live config to '%s': %s\n",
+			     config_.state_file_path.c_str(), err.c_str());
 	}
 }
 
@@ -709,6 +788,21 @@ LiveConfig RelayPipeline::live_config() const
 {
 	std::lock_guard<std::mutex> lock(config_mutex_);
 	return live_config_;
+}
+
+bool RelayPipeline::persist_state(std::string *error_out) const
+{
+	if (config_.state_file_path.empty())
+		return true;
+	std::lock_guard<std::mutex> slock(state_file_mutex_);
+	PersistedState st{};
+	st.panic = panic_.load(std::memory_order_acquire);
+	st.config = live_config();
+	std::string local_err;
+	const bool ok = save_state_file_atomic(config_.state_file_path, st, local_err);
+	if (!ok && error_out)
+		*error_out = local_err;
+	return ok;
 }
 
 float RelayPipeline::effective_delay_ms() const
@@ -724,31 +818,43 @@ uint32_t RelayPipeline::effective_delay_frames() const
 	return ring_.effective_delay_frames();
 }
 
-void RelayPipeline::update_telemetry(const LiveConfig &cfg, uint32_t face_count, uint32_t text_box_count, bool panic,
-				     bool fail_closed, bool motion_trip, bool model_err, bool text_model_err)
+void RelayPipeline::recompute_status_locked()
 {
 	uint32_t flags = 0;
-	if (panic)
+	if (telemetry_.panic)
 		flags |= static_cast<uint32_t>(StatusFlag::Panic);
-	if (fail_closed)
+	if (telemetry_.fail_closed)
 		flags |= static_cast<uint32_t>(StatusFlag::FailClosed);
-	if (motion_trip)
+	if (telemetry_.motion_trip)
 		flags |= static_cast<uint32_t>(StatusFlag::MotionTrip);
-	if (model_err)
+	if (telemetry_.model_err)
 		flags |= static_cast<uint32_t>(StatusFlag::ModelErr);
+	if (telemetry_.stream_state != StreamState::Streaming)
+		flags |= static_cast<uint32_t>(StatusFlag::Reconnecting);
 	if (flags == 0)
 		flags = static_cast<uint32_t>(StatusFlag::Safe);
 
 	const char *label = "SAFE";
-	if (panic)
+	if (telemetry_.panic)
 		label = "PANIC";
-	else if (model_err)
+	else if (telemetry_.stream_state == StreamState::Reconnecting)
+		label = "RECONNECTING";
+	else if (telemetry_.stream_state == StreamState::Waiting)
+		label = "WAITING";
+	else if (telemetry_.model_err)
 		label = "MODEL_ERR";
-	else if (motion_trip)
+	else if (telemetry_.motion_trip)
 		label = "MOTION_TRIP";
-	else if (fail_closed)
+	else if (telemetry_.fail_closed)
 		label = "FAIL_CLOSED";
 
+	telemetry_.status_flags = flags;
+	telemetry_.status_label = label;
+}
+
+void RelayPipeline::update_telemetry(const LiveConfig &cfg, uint32_t face_count, uint32_t text_box_count, bool panic,
+				     bool fail_closed, bool motion_trip, bool model_err, bool text_model_err)
+{
 	std::lock_guard<std::mutex> tlock(telemetry_mutex_);
 	telemetry_.fps = measured_fps_;
 	telemetry_.active_provider = provider_name_;
@@ -762,14 +868,13 @@ void RelayPipeline::update_telemetry(const LiveConfig &cfg, uint32_t face_count,
 	telemetry_.frames_processed = frames_processed_;
 	telemetry_.detections_completed = detections_completed_;
 	telemetry_.missed_deadlines = ring_.missed_deadlines();
-	telemetry_.status_flags = flags;
-	telemetry_.status_label = label;
 	telemetry_.panic = panic;
 	telemetry_.fail_closed = fail_closed;
 	telemetry_.motion_trip = motion_trip;
 	telemetry_.model_err = model_err;
 	telemetry_.text_model_err = text_model_err;
 	telemetry_.config = cfg;
+	recompute_status_locked();
 }
 
 TelemetrySnapshot RelayPipeline::snapshot_telemetry() const

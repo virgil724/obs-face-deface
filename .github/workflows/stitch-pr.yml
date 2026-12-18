@@ -168,7 +168,8 @@ jobs:
           gh pr view "$PR" --json comments | jq -r --arg since "$head_date" '
             [.comments[] | select(.author.login == "github-actions" and .createdAt > $since
               and (.body | startswith("**Stitch pipeline: needs a human.**")
-                       or startswith("**Stitch pipeline: sent back to Sonnet.**")))] | last | .body // empty' \
+                       or startswith("**Stitch pipeline: sent back to Sonnet.**")))] | last | .body // empty
+            | split("\n[Run log](")[0] | sub("^\\*\\*Stitch pipeline: [^*]*\\*\\*\\s*"; "")' \
             > "$RUNNER_TEMP/review-feedback.md"
           has_feedback=false; [ -s "$RUNNER_TEMP/review-feedback.md" ] && has_feedback=true
           need_fix=false
@@ -221,7 +222,8 @@ jobs:
             The last pipeline run did not merge this PR. Fix every blocking point below in the code, add the tests
             it asks for, and correct the PR description with `gh pr edit {0} --body-file <file>` where it says the
             description is wrong. A point that needs the owner''s decision (not code) cannot be fixed by you: say so
-            in your summary and leave it.
+            in your summary and leave it. Labels, re-runs and dispatches are handled by the pipeline, not by you.
+            Write scratch files such as the new PR body under `/tmp`, never inside the repository.
 
             {1}', matrix.pr, steps.state.outputs.feedback) || '' }}
 

@@ -37,14 +37,9 @@ ShowLanguageDialog=auto
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
-; The project file only overrides a few strings; the complete translation comes
-; from Inno Setup when the compiler ships it. Older compilers fall back to English for
-; the strings the override file does not define.
-#if FileExists(CompilerPath + "Languages\ChineseTraditional.isl")
-Name: "zh_TW"; MessagesFile: "compiler:Languages\ChineseTraditional.isl,@ISS_SOURCE_DIR@\installer\ChineseTraditional.isl"
-#else
-Name: "zh_TW"; MessagesFile: "compiler:Default.isl,@ISS_SOURCE_DIR@\installer\ChineseTraditional.isl"
-#endif
+; Default.isl first so any message newer than the vendored translation still
+; resolves; the project file then overrides a few strings.
+Name: "zh_TW"; MessagesFile: "compiler:Default.isl,@ISS_SOURCE_DIR@\installer\ChineseTraditional.isl,@ISS_SOURCE_DIR@\installer\obs-face-deface.zh_TW.isl"
 
 [CustomMessages]
 en.ObsRunningMessage=OBS Studio (obs64.exe) is currently running. Please close OBS Studio and click Retry to continue, or Cancel to exit setup.

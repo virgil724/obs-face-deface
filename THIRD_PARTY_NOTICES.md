@@ -15,6 +15,10 @@
 `scrfd_2.5g.onnx` and `scrfd_10g.onnx` are extracted from InsightFace v0.7 (`buffalo_m` / `buffalo_l`), Copyright InsightFace Authors. Pretrained InsightFace model weights are distributed for non-commercial research/personal use; review the InsightFace license terms before commercial redistribution:
 https://github.com/deepinsight/insightface
 
+## Inno Setup Traditional Chinese translation
+
+`installer/ChineseTraditional.isl` is from Inno Setup (https://jrsoftware.org/isinfo.php), Copyright (C) 1997-2026 Jordan Russell and Martijn Laan, translated by GoneTone and earlier contributors credited in the file. It is used under the Inno Setup License (https://jrsoftware.org/files/is/license.txt) and modified only by adding a header comment and a UTF-8 BOM.
+
 ## Moblin
 
 The mask geometry, strength formulas and compositing approach are ported from

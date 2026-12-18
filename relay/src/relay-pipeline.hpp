@@ -209,6 +209,8 @@ private:
 	FaceTracker tracker_;
 	MotionTripwire motion_tripwire_;
 	FrameMasker masker_;
+	std::vector<TrackedFace> faces_to_mask_scratch_;
+	std::vector<BoxClusterMeta> merge_meta_scratch_;
 
 	bool has_ever_detected_ = false;
 	uint64_t last_detection_capture_ns_ = 0;

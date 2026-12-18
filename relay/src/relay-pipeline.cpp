@@ -22,33 +22,10 @@ LiveConfig sanitize_live_config(const LiveConfig &in)
 	return out;
 }
 
-void merge_detection_union(std::vector<TrackedFace> &out, const std::vector<FaceDetection> &detections)
+void merge_detection_union(std::vector<TrackedFace> &out, std::vector<BoxClusterMeta> &meta_scratch,
+			   const std::vector<FaceDetection> &detections)
 {
-	for (const FaceDetection &d : detections) {
-		bool duplicate = false;
-		for (const TrackedFace &existing : out) {
-			const float dx = existing.cx - d.cx;
-			const float dy = existing.cy - d.cy;
-			const float dist_sq = dx * dx + dy * dy;
-			const float max_s = std::max(existing.width, existing.height);
-			const float d_s = std::max(d.width, d.height);
-			const float size_diff = std::fabs(max_s - d_s);
-			if (dist_sq < 0.00025f && size_diff < std::max(0.015f, max_s * 0.20f)) {
-				duplicate = true;
-				break;
-			}
-		}
-		if (!duplicate) {
-			TrackedFace tf;
-			tf.cx = d.cx;
-			tf.cy = d.cy;
-			tf.width = d.width;
-			tf.height = d.height;
-			tf.angle = d.angle;
-			tf.profile_risk = d.profile_risk;
-			out.push_back(tf);
-		}
-	}
+	box_merge::merge_detections_into_tracked(out, meta_scratch, detections);
 }
 
 } // namespace
@@ -390,7 +367,7 @@ bool RelayPipeline::process_frame(const uint8_t *in_rgba, uint8_t *out_rgba, uin
 				      ((capture_ns - last_detection_capture_ns_) > stale_ns);
 
 	bool fail_closed = false;
-	std::vector<TrackedFace> faces_to_mask;
+	faces_to_mask_scratch_.clear();
 
 	if (!push.bypass) {
 		const LookaheadReleaseDecision dec = ring_.pop_release();
@@ -404,16 +381,19 @@ bool RelayPipeline::process_frame(const uint8_t *in_rgba, uint8_t *out_rgba, uin
 				std::memcpy(out_rgba, ring_frames_[dec.gpu_slot].data(), frame_bytes);
 			fail_closed = dec.fail_closed || model_err || not_ready || detector_stalled;
 			if (!fail_closed) {
-				faces_to_mask = tracker_.predict(dec.capture_ns);
-				merge_detection_union(faces_to_mask, dec.faces);
+				const auto &predicted = tracker_.predict(dec.capture_ns);
+				faces_to_mask_scratch_.assign(predicted.begin(), predicted.end());
+				merge_detection_union(faces_to_mask_scratch_, merge_meta_scratch_, dec.faces);
 			}
 		}
 	} else {
 		if (out_rgba != in_rgba)
 			std::memcpy(out_rgba, in_rgba, frame_bytes);
 		fail_closed = model_err || not_ready || !has_ever_detected_ || detector_stalled;
-		if (!fail_closed)
-			faces_to_mask = tracker_.predict(capture_ns);
+		if (!fail_closed) {
+			const auto &predicted = tracker_.predict(capture_ns);
+			faces_to_mask_scratch_.assign(predicted.begin(), predicted.end());
+		}
 	}
 
 	// 6. Apply masking / cover-all in-place on out_rgba.
@@ -431,7 +411,7 @@ bool RelayPipeline::process_frame(const uint8_t *in_rgba, uint8_t *out_rgba, uin
 		masker_.apply_cover_all(out_rgba, width, height, width * 4u, mask_cfg);
 	} else {
 		const StaticZonesConfig *zones_ptr = cfg.static_zones.has_active_zones() ? &cfg.static_zones : nullptr;
-		masker_.apply(out_rgba, width, height, width * 4u, faces_to_mask, mask_cfg, zones_ptr);
+		masker_.apply(out_rgba, width, height, width * 4u, faces_to_mask_scratch_, mask_cfg, zones_ptr);
 	}
 
 	// 7. Update wall-clock FPS & telemetry snapshot.
@@ -450,8 +430,8 @@ bool RelayPipeline::process_frame(const uint8_t *in_rgba, uint8_t *out_rgba, uin
 		}
 	}
 
-	update_telemetry(cfg, static_cast<uint32_t>(faces_to_mask.size()), panic, fail_closed, motion_trip_active,
-			 model_err);
+	update_telemetry(cfg, static_cast<uint32_t>(faces_to_mask_scratch_.size()), panic, fail_closed,
+			 motion_trip_active, model_err);
 	return true;
 }
 

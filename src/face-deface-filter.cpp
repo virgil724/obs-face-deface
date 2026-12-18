@@ -2053,12 +2053,12 @@ void filter_render(void *data, gs_effect_t *)
 						? f->release_tracker.predict(dec.capture_ns)
 						: f->tracker.predict(dec.capture_ns);
 			mask_faces = sticker_faces;
-			// Append future [t+1..t+L] lookahead-union detections into mask_faces so fast
-			// emerging motion is pre-masked without duplicating stickers.
+			// Conservatively merge future [t+1..t+L] lookahead-union detections into mask_faces
+			// so fast emerging motion is pre-masked without duplicating stickers or GPU draw work.
 			const size_t exact_n = std::min<size_t>(dec.exact_face_count, dec.faces.size());
-			for (size_t i = exact_n; i < dec.faces.size(); ++i) {
-				const FaceDetection &d = dec.faces[i];
-				mask_faces.push_back({d.cx, d.cy, d.width, d.height, d.angle, d.profile_risk});
+			if (exact_n < dec.faces.size()) {
+				std::vector<BoxClusterMeta> merge_meta;
+				box_merge::merge_detections_into_tracked(mask_faces, merge_meta, dec.faces, exact_n);
 			}
 		}
 	}

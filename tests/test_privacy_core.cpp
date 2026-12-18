@@ -784,6 +784,178 @@ void test_safety_monitor_hub()
 	CHECK(hub.instance_count() == 0);
 }
 
+template<typename Box> bool point_in_any_box(float px, float py, const std::vector<Box> &boxes, float eps = 1e-5f)
+{
+	for (const Box &b : boxes) {
+		const float x0 = b.cx - 0.5f * b.width;
+		const float x1 = b.cx + 0.5f * b.width;
+		const float y0 = b.cy - 0.5f * b.height;
+		const float y1 = b.cy + 0.5f * b.height;
+		if (px >= x0 - eps && px <= x1 + eps && py >= y0 - eps && py <= y1 + eps)
+			return true;
+	}
+	return false;
+}
+
+template<typename Box> void check_all_corners_covered(const std::vector<FaceDetection> &inputs, const std::vector<Box> &outputs)
+{
+	for (const FaceDetection &d : inputs) {
+		const float x0 = d.cx - 0.5f * d.width;
+		const float x1 = d.cx + 0.5f * d.width;
+		const float y0 = d.cy - 0.5f * d.height;
+		const float y1 = d.cy + 0.5f * d.height;
+		CHECK(point_in_any_box(x0, y0, outputs));
+		CHECK(point_in_any_box(x1, y0, outputs));
+		CHECK(point_in_any_box(x0, y1, outputs));
+		CHECK(point_in_any_box(x1, y1, outputs));
+	}
+}
+
+void test_lookahead_ring_union_dedup_and_conservative_merge()
+{
+	LookaheadConfig cfg;
+	cfg.target_delay_ms = 150; // 9 delay frames @ 60 fps -> 10 slots
+	cfg.fps = 60.0f;
+	cfg.frame_width = 1920;
+	cfg.frame_height = 1080;
+	cfg.bytes_per_pixel = 4;
+	cfg.lookahead_union = true;
+	cfg.fail_closed_on_missing = true;
+
+	// 1) 15 moving faces across 10 slots [t, t+9]:
+	//    - exact_face_count == 15 and first 15 entries match frame `t` exactly
+	//    - overlapping future detections merge into ~15 conservative envelopes (NOT 135)
+	//    - every corner of every input detection in [t, t+9] lies inside at least one returned box
+	//    - maximum profile_risk is preserved
+	//    - union_frames_used == 10
+	{
+		LookaheadRing ring(cfg);
+		CHECK(ring.effective_delay_frames() == 9);
+		CHECK(ring.slot_count() == 10);
+
+		constexpr int kFaces = 15;
+		std::vector<std::vector<FaceDetection>> slot_inputs(10);
+		std::vector<FaceDetection> all_inputs;
+
+		for (int s = 0; s < 10; ++s) {
+			const auto push = ring.push_frame(static_cast<uint64_t>(s + 1) * 16666667ULL);
+			std::vector<FaceDetection> frame_faces;
+			frame_faces.reserve(kFaces);
+			for (int i = 0; i < kFaces; ++i) {
+				const int col = i % 5;
+				const int row = i / 5;
+				FaceDetection d{};
+				d.cx = 0.08f + static_cast<float>(col) * 0.19f + 0.004f * static_cast<float>(s);
+				d.cy = 0.20f + static_cast<float>(row) * 0.30f + 0.001f * static_cast<float>(s);
+				d.width = 120.0f / 1920.0f;
+				d.height = 150.0f / 1080.0f;
+				d.score = 0.90f;
+				d.profile_risk = (s == 7 && i == 3) ? 0.85f : 0.15f;
+				frame_faces.push_back(d);
+				all_inputs.push_back(d);
+			}
+			slot_inputs[static_cast<size_t>(s)] = frame_faces;
+			CHECK(ring.submit_detection(push.frame_id, std::move(frame_faces)));
+		}
+
+		const auto dec = ring.pop_release();
+		CHECK(dec.ready && !dec.fail_closed && dec.exact_detection_arrived);
+		CHECK(dec.exact_face_count == kFaces);
+		CHECK(dec.union_frames_used == 10);
+		// Regression guard: unmerged concatenation would emit 150 entries; merged emits <= 30.
+		CHECK(dec.faces.size() <= static_cast<size_t>(kFaces * 2));
+		CHECK(dec.faces.size() >= static_cast<size_t>(kFaces));
+
+		// First exact_face_count entries must be bit-for-bit equal to frame `t` detections.
+		for (size_t i = 0; i < kFaces; ++i) {
+			CHECK(std::abs(dec.faces[i].cx - slot_inputs[0][i].cx) < 1e-6f);
+			CHECK(std::abs(dec.faces[i].cy - slot_inputs[0][i].cy) < 1e-6f);
+			CHECK(std::abs(dec.faces[i].width - slot_inputs[0][i].width) < 1e-6f);
+			CHECK(std::abs(dec.faces[i].height - slot_inputs[0][i].height) < 1e-6f);
+			CHECK(std::abs(dec.faces[i].profile_risk - slot_inputs[0][i].profile_risk) < 1e-6f);
+		}
+
+		// Every corner of every input box in [t, t+9] must be covered.
+		check_all_corners_covered(all_inputs, dec.faces);
+
+		// Maximum profile_risk (0.85f on face 3 at slot 7) must be preserved in merged output.
+		bool found_high_risk = false;
+		for (size_t i = dec.exact_face_count; i < dec.faces.size(); ++i) {
+			if (dec.faces[i].profile_risk >= 0.849f)
+				found_high_risk = true;
+		}
+		CHECK(found_high_risk);
+
+		// Folding dec.faces into tracked faces via box_merge reduces 15 exact + 15 future -> 15!
+		std::vector<TrackedFace> tracked;
+		for (const FaceDetection &d : slot_inputs[0])
+			tracked.push_back({d.cx, d.cy, d.width, d.height, d.angle, d.profile_risk});
+		std::vector<BoxClusterMeta> meta;
+		box_merge::merge_detections_into_tracked(tracked, meta, dec.faces);
+		CHECK(tracked.size() == static_cast<size_t>(kFaces));
+		check_all_corners_covered(all_inputs, tracked);
+	}
+
+	// 2) Stationary faces across [t, t+9]: future boxes are strictly enclosed by exact frame `t`
+	//    detections with equal profile_risk -> zero redundant duplicates appended.
+	{
+		LookaheadRing ring(cfg);
+		const std::vector<FaceDetection> static_faces = {
+			make_face(0.25f, 0.50f, 0.12f),
+			make_face(0.75f, 0.50f, 0.12f),
+		};
+		for (int s = 0; s < 10; ++s) {
+			const auto push = ring.push_frame(static_cast<uint64_t>(s + 1) * 16666667ULL);
+			CHECK(ring.submit_detection(push.frame_id, static_faces));
+		}
+		const auto dec = ring.pop_release();
+		CHECK(dec.ready && !dec.fail_closed);
+		CHECK(dec.exact_face_count == 2);
+		CHECK(dec.union_frames_used == 10);
+		CHECK(dec.faces.size() == 2);
+		check_all_corners_covered(static_faces, dec.faces);
+	}
+
+	// 3) Two non-overlapping faces remain separate entries after merging.
+	{
+		std::vector<TrackedFace> out;
+		std::vector<BoxClusterMeta> meta;
+		const std::vector<FaceDetection> separated = {
+			make_face(0.20f, 0.50f, 0.10f),
+			make_face(0.45f, 0.50f, 0.10f),
+		};
+		box_merge::merge_detections_into_tracked(out, meta, separated);
+		CHECK(out.size() == 2);
+		check_all_corners_covered(separated, out);
+	}
+
+	// 4) Cluster expansion cap: a dense row of 6 closely-packed overlapping faces must NOT
+	//    collapse into one giant bounding box spanning the whole row.
+	{
+		std::vector<TrackedFace> out;
+		std::vector<BoxClusterMeta> meta;
+		std::vector<FaceDetection> dense_row;
+		const float w = 0.08f;
+		const float h = 0.12f;
+		for (int i = 0; i < 6; ++i) {
+			FaceDetection d{};
+			d.cx = 0.15f + static_cast<float>(i) * 0.055f; // ~31% overlap between adjacent boxes
+			d.cy = 0.50f;
+			d.width = w;
+			d.height = h;
+			d.score = 0.9f;
+			dense_row.push_back(d);
+		}
+		box_merge::merge_detections_into_tracked(out, meta, dense_row);
+		CHECK(out.size() >= 3); // Must not collapse all 6 into 1 giant mask
+		for (const TrackedFace &tf : out) {
+			CHECK(tf.width <= w * box_merge::kMaxClusterWidthRatio + 1e-4f);
+			CHECK(tf.height <= h * box_merge::kMaxClusterHeightRatio + 1e-4f);
+		}
+		check_all_corners_covered(dense_row, out);
+	}
+}
+
 } // namespace
 
 int main()
@@ -798,6 +970,7 @@ int main()
 	test_lookahead_ring_vram_clamping_and_pool();
 	test_adaptive_privacy_floors();
 	test_safety_monitor_hub();
+	test_lookahead_ring_union_dedup_and_conservative_merge();
 	std::printf("all privacy core tests passed\n");
 	return 0;
 }

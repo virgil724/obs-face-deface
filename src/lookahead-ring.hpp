@@ -17,10 +17,229 @@
 
 #include "face-detector.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
 #include <vector>
+
+struct BoxClusterMeta {
+	float max_member_w = 0.0f;
+	float max_member_h = 0.0f;
+};
+
+namespace box_merge {
+
+constexpr float kIouThreshold = 0.15f;
+constexpr float kIosThreshold = 0.30f;
+constexpr float kCenterDistRatio = 0.70f;
+constexpr float kMaxClusterWidthRatio = 2.25f;
+constexpr float kMaxClusterHeightRatio = 2.25f;
+constexpr float kMaxClusterAreaRatio = 3.50f;
+
+template<typename BoxA, typename BoxB>
+inline bool strictly_encloses(const BoxA &outer, const BoxB &inner, float eps = 1e-5f)
+{
+	if (!std::isfinite(outer.cx) || !std::isfinite(outer.cy) || !std::isfinite(outer.width) ||
+	    !std::isfinite(outer.height) || !std::isfinite(inner.cx) || !std::isfinite(inner.cy) ||
+	    !std::isfinite(inner.width) || !std::isfinite(inner.height)) {
+		return false;
+	}
+	const float ow = std::max(0.0f, outer.width);
+	const float oh = std::max(0.0f, outer.height);
+	const float iw = std::max(0.0f, inner.width);
+	const float ih = std::max(0.0f, inner.height);
+
+	const float ox0 = outer.cx - 0.5f * ow;
+	const float ox1 = outer.cx + 0.5f * ow;
+	const float oy0 = outer.cy - 0.5f * oh;
+	const float oy1 = outer.cy + 0.5f * oh;
+
+	const float ix0 = inner.cx - 0.5f * iw;
+	const float ix1 = inner.cx + 0.5f * iw;
+	const float iy0 = inner.cy - 0.5f * ih;
+	const float iy1 = inner.cy + 0.5f * ih;
+
+	return ox0 <= ix0 + eps && ox1 >= ix1 - eps && oy0 <= iy0 + eps && oy1 >= iy1 - eps &&
+	       outer.profile_risk >= inner.profile_risk - eps;
+}
+
+template<typename BoxA, typename BoxB>
+inline bool can_merge(const BoxA &a, const BoxB &b, const BoxClusterMeta &meta_a, const BoxClusterMeta &meta_b,
+		      float &out_score)
+{
+	if (!std::isfinite(a.cx) || !std::isfinite(a.cy) || !std::isfinite(a.width) || !std::isfinite(a.height) ||
+	    !std::isfinite(b.cx) || !std::isfinite(b.cy) || !std::isfinite(b.width) || !std::isfinite(b.height)) {
+		return false;
+	}
+	const float aw = std::max(0.0f, a.width);
+	const float ah = std::max(0.0f, a.height);
+	const float bw = std::max(0.0f, b.width);
+	const float bh = std::max(0.0f, b.height);
+	if (aw <= 0.0f || ah <= 0.0f || bw <= 0.0f || bh <= 0.0f)
+		return false;
+
+	const float ax0 = a.cx - 0.5f * aw;
+	const float ax1 = a.cx + 0.5f * aw;
+	const float ay0 = a.cy - 0.5f * ah;
+	const float ay1 = a.cy + 0.5f * ah;
+
+	const float bx0 = b.cx - 0.5f * bw;
+	const float bx1 = b.cx + 0.5f * bw;
+	const float by0 = b.cy - 0.5f * bh;
+	const float by1 = b.cy + 0.5f * bh;
+
+	const float ix0 = std::max(ax0, bx0);
+	const float iy0 = std::max(ay0, by0);
+	const float ix1 = std::min(ax1, bx1);
+	const float iy1 = std::min(ay1, by1);
+	const float iw = std::max(0.0f, ix1 - ix0);
+	const float ih = std::max(0.0f, iy1 - iy0);
+	const float inter = iw * ih;
+
+	const float area_a = aw * ah;
+	const float area_b = bw * bh;
+	const float uni = area_a + area_b - inter;
+	const float iou = (uni > 1e-9f) ? (inter / uni) : 0.0f;
+	const float min_area = std::min(area_a, area_b);
+	const float ios = (min_area > 1e-9f) ? (inter / min_area) : 0.0f;
+
+	const float half_w = std::max(0.5f * (aw + bw), 1e-5f);
+	const float half_h = std::max(0.5f * (ah + bh), 1e-5f);
+	const float nx = std::fabs(a.cx - b.cx) / half_w;
+	const float ny = std::fabs(a.cy - b.cy) / half_h;
+
+	const bool spatial_overlap =
+		(iou >= kIouThreshold) || (ios >= kIosThreshold) ||
+		(nx <= kCenterDistRatio && ny <= kCenterDistRatio);
+	if (!spatial_overlap)
+		return false;
+
+	// If one box already encloses the other, merging adds zero area expansion.
+	const bool one_encloses_other =
+		(ax0 <= bx0 + 1e-5f && ax1 >= bx1 - 1e-5f && ay0 <= by0 + 1e-5f && ay1 >= by1 - 1e-5f) ||
+		(bx0 <= ax0 + 1e-5f && bx1 >= ax1 - 1e-5f && by0 <= ay0 + 1e-5f && by1 >= ay1 - 1e-5f);
+	if (!one_encloses_other) {
+		const float mw = std::max(ax1, bx1) - std::min(ax0, bx0);
+		const float mh = std::max(ay1, by1) - std::min(ay0, by0);
+		const float ref_w = std::max({meta_a.max_member_w, meta_b.max_member_w, 1e-5f});
+		const float ref_h = std::max({meta_a.max_member_h, meta_b.max_member_h, 1e-5f});
+
+		if (mw > ref_w * kMaxClusterWidthRatio || mh > ref_h * kMaxClusterHeightRatio)
+			return false;
+		if ((mw * mh) > (ref_w * ref_h) * kMaxClusterAreaRatio)
+			return false;
+	}
+
+	out_score = std::max(iou, ios * 0.9f) + (1.0f - std::min(1.0f, std::max(nx, ny))) * 0.1f;
+	return true;
+}
+
+template<typename BoxDst, typename BoxSrc>
+inline void merge_envelope(BoxDst &dst, const BoxSrc &src, BoxClusterMeta &dst_meta, const BoxClusterMeta &src_meta)
+{
+	const float dw = std::max(0.0f, dst.width);
+	const float dh = std::max(0.0f, dst.height);
+	const float sw = std::max(0.0f, src.width);
+	const float sh = std::max(0.0f, src.height);
+
+	const float x0 = std::min(dst.cx - 0.5f * dw, src.cx - 0.5f * sw);
+	const float y0 = std::min(dst.cy - 0.5f * dh, src.cy - 0.5f * sh);
+	const float x1 = std::max(dst.cx + 0.5f * dw, src.cx + 0.5f * sw);
+	const float y1 = std::max(dst.cy + 0.5f * dh, src.cy + 0.5f * sh);
+
+	dst.cx = 0.5f * (x0 + x1);
+	dst.cy = 0.5f * (y0 + y1);
+	dst.width = x1 - x0;
+	dst.height = y1 - y0;
+	dst.profile_risk = std::max(dst.profile_risk, src.profile_risk);
+	if constexpr (requires { dst.score; src.score; }) {
+		if (src.score > dst.score) {
+			dst.score = src.score;
+			dst.angle = src.angle;
+		}
+	}
+
+	dst_meta.max_member_w = std::max(dst_meta.max_member_w, src_meta.max_member_w);
+	dst_meta.max_member_h = std::max(dst_meta.max_member_h, src_meta.max_member_h);
+}
+
+template<typename Box, typename SrcBox>
+inline void merge_candidate(std::vector<Box> &clusters, std::vector<BoxClusterMeta> &meta, const SrcBox &cand)
+{
+	const BoxClusterMeta cand_meta{std::max(0.0f, cand.width), std::max(0.0f, cand.height)};
+	size_t best_idx = clusters.size();
+	float best_score = -1.0f;
+	for (size_t i = 0; i < clusters.size(); ++i) {
+		float score = 0.0f;
+		if (can_merge(clusters[i], cand, meta[i], cand_meta, score) && score > best_score) {
+			best_score = score;
+			best_idx = i;
+		}
+	}
+	if (best_idx < clusters.size()) {
+		merge_envelope(clusters[best_idx], cand, meta[best_idx], cand_meta);
+	} else {
+		Box b{};
+		b.cx = cand.cx;
+		b.cy = cand.cy;
+		b.width = cand.width;
+		b.height = cand.height;
+		b.angle = cand.angle;
+		b.profile_risk = cand.profile_risk;
+		if constexpr (requires { b.score; cand.score; }) {
+			b.score = cand.score;
+		}
+		if constexpr (requires { b.keypoints; cand.keypoints; b.has_keypoints; cand.has_keypoints; }) {
+			b.keypoints = cand.keypoints;
+			b.has_keypoints = cand.has_keypoints;
+		}
+		clusters.push_back(b);
+		meta.push_back(cand_meta);
+	}
+}
+
+template<typename Box>
+inline void consolidate_clusters(std::vector<Box> &clusters, std::vector<BoxClusterMeta> &meta)
+{
+	bool merged_any = true;
+	while (merged_any) {
+		merged_any = false;
+		for (size_t i = 0; i < clusters.size(); ++i) {
+			for (size_t j = i + 1; j < clusters.size();) {
+				float score = 0.0f;
+				if (can_merge(clusters[i], clusters[j], meta[i], meta[j], score)) {
+					merge_envelope(clusters[i], clusters[j], meta[i], meta[j]);
+					clusters.erase(clusters.begin() + static_cast<ptrdiff_t>(j));
+					meta.erase(meta.begin() + static_cast<ptrdiff_t>(j));
+					merged_any = true;
+				} else {
+					++j;
+				}
+			}
+		}
+	}
+}
+
+template<typename TrackedBox>
+inline void merge_detections_into_tracked(std::vector<TrackedBox> &out, std::vector<BoxClusterMeta> &meta_scratch,
+					  const std::vector<FaceDetection> &detections, size_t start_index = 0)
+{
+	meta_scratch.clear();
+	const size_t incoming = start_index < detections.size() ? (detections.size() - start_index) : 0;
+	meta_scratch.reserve(out.size() + incoming);
+	for (const TrackedBox &existing : out)
+		meta_scratch.push_back({std::max(0.0f, existing.width), std::max(0.0f, existing.height)});
+
+	for (size_t i = start_index; i < detections.size(); ++i)
+		merge_candidate(out, meta_scratch, detections[i]);
+
+	if (out.size() > 1)
+		consolidate_clusters(out, meta_scratch);
+}
+
+} // namespace box_merge
 
 struct LookaheadConfig {
 	static constexpr uint32_t kMaxDelayMs = 150;
@@ -164,6 +383,10 @@ private:
 
 	uint64_t late_detections_ = 0;
 	uint64_t missed_deadlines_ = 0;
+
+	// Reusable scratch buffers for lookahead union deduplication (avoids per-frame heap allocs).
+	std::vector<FaceDetection> future_merge_scratch_;
+	std::vector<BoxClusterMeta> future_meta_scratch_;
 };
 
 /*

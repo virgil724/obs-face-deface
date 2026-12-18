@@ -492,6 +492,91 @@ void test_relay_pipeline()
 		CHECK(std::fabs(pipe.effective_delay_ms() - 300.0f) < 1.0f);
 		pipe.stop();
 	}
+
+	// 2d. Moving crowd lookahead union deduplication & zero-leak regression test:
+	//     15 moving faces with 150 ms delay @ 60 fps (9 delay frames) must merge into 15
+	//     envelopes (not ~150 duplicates) while still masking every face trajectory pixel.
+	{
+		constexpr uint32_t CW = 640;
+		constexpr uint32_t CH = 360;
+		constexpr uint64_t kStep60Ns = 16666667ULL;
+		constexpr int kCrowdFaces = 15;
+
+		auto make_crowd = [](int frame_idx) {
+			std::vector<FaceDetection> faces;
+			faces.reserve(kCrowdFaces);
+			for (int i = 0; i < kCrowdFaces; ++i) {
+				const int col = i % 5;
+				const int row = i / 5;
+				FaceDetection d{};
+				// Move ~0.0045 normalized per frame (~2.9 px/frame on 640w, > old 0.00025 dist_sq over window).
+				const float phase = static_cast<float>(frame_idx);
+				d.cx = 0.10f + static_cast<float>(col) * 0.19f + 0.015f * std::sin(phase * 0.15f);
+				d.cy = 0.20f + static_cast<float>(row) * 0.30f + 0.010f * std::cos(phase * 0.12f);
+				d.width = 0.0625f;
+				d.height = 0.1389f;
+				d.score = 0.92f;
+				d.profile_risk = 0.10f;
+				faces.push_back(d);
+			}
+			return faces;
+		};
+
+		std::atomic<int> det_frame{0};
+		auto mock_crowd_detector = [&](const uint8_t *, int, int, std::vector<FaceDetection> &faces,
+					       std::string &) -> bool {
+			const int idx = det_frame.fetch_add(1, std::memory_order_relaxed);
+			faces = make_crowd(idx);
+			return true;
+		};
+
+		relay::PipelineConfig cfg{};
+		cfg.nominal_fps = 60.0f;
+		cfg.target_delay_ms = 150; // 9 delay frames @ 60 fps
+		cfg.lookahead_union = true;
+		cfg.allow_subframerate_bracketing = false;
+		cfg.initial_live.mask_type = relay::MaskStyle::Solid;
+		cfg.initial_live.solid_color = {11, 22, 33, 255};
+		cfg.initial_live.panic_color = {0, 0, 0, 255};
+		cfg.initial_live.crowd_mode = true;
+
+		relay::RelayPipeline pipe(cfg, mock_crowd_detector, "MockCrowd");
+		CHECK(pipe.start());
+
+		auto in = make_solid_frame(CW, CH, 200, 200, 200);
+		std::vector<uint8_t> out(in.size(), 0);
+
+		// Warmup 9 frames, then release frames 0..5 (total 15 frames).
+		for (int f = 0; f < 15; ++f) {
+			CHECK(pipe.process_frame(in.data(), out.data(), CW, CH,
+						 static_cast<uint64_t>(f + 1) * kStep60Ns));
+			CHECK(pipe.wait_for_idle(1000));
+		}
+
+		const auto snap = pipe.snapshot_telemetry();
+		CHECK(snap.status_label == "SAFE");
+		CHECK(!snap.fail_closed);
+		// Regression guard: must deduplicate to ~15 faces, never ~150!
+		CHECK(snap.face_count == static_cast<uint32_t>(kCrowdFaces));
+
+		// Frame released on f == 14 is frame_idx == 5, with lookahead union over [5..14].
+		// Verify centers of all 15 faces at frame 5 AND future frame 14 are masked!
+		const auto released_faces = make_crowd(5);
+		const auto future_faces = make_crowd(14);
+		for (int i = 0; i < kCrowdFaces; ++i) {
+			const uint32_t rx = static_cast<uint32_t>(std::clamp(released_faces[i].cx * CW, 0.0f, float(CW - 1)));
+			const uint32_t ry = static_cast<uint32_t>(std::clamp(released_faces[i].cy * CH, 0.0f, float(CH - 1)));
+			CHECK(pixel_equals(out, CW, rx, ry, 11, 22, 33));
+
+			const uint32_t fx = static_cast<uint32_t>(std::clamp(future_faces[i].cx * CW, 0.0f, float(CW - 1)));
+			const uint32_t fy = static_cast<uint32_t>(std::clamp(future_faces[i].cy * CH, 0.0f, float(CH - 1)));
+			CHECK(pixel_equals(out, CW, fx, fy, 11, 22, 33));
+		}
+		// Far corner background remains untouched (faces did not collapse into one giant mask).
+		CHECK(pixel_equals(out, CW, 4, 4, 200, 200, 200));
+
+		pipe.stop();
+	}
 }
 
 // =========================================================================

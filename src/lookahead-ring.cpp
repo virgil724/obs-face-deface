@@ -186,6 +186,10 @@ LookaheadReleaseDecision LookaheadRing::pop_release()
 	}
 
 	bool has_future_detection = false;
+	if (config_.lookahead_union) {
+		future_merge_scratch_.clear();
+		future_meta_scratch_.clear();
+	}
 	for (size_t i = 1; i < count_; ++i) {
 		const size_t future_idx = (head_ + i) % slot_count_;
 		const SlotEntry &future = slots_[future_idx];
@@ -193,11 +197,30 @@ LookaheadReleaseDecision LookaheadRing::pop_release()
 			has_future_detection = true;
 			if (config_.lookahead_union) {
 				// Union detections from buffered future frames (t + 1 .. t + L) that
-				// already completed inference so emerging or fast-moving faces are
-				// pre-covered before reaching frame `t`.
-				out.faces.insert(out.faces.end(), future.detections.begin(), future.detections.end());
+				// already completed inference, merging overlapping boxes into
+				// conservative bounding envelopes so emerging or fast-moving faces are
+				// pre-covered without O(L * F) duplicate masking work.
+				for (const FaceDetection &d : future.detections)
+					box_merge::merge_candidate(future_merge_scratch_, future_meta_scratch_, d);
 				++out.union_frames_used;
 			}
+		}
+	}
+	if (config_.lookahead_union && !future_merge_scratch_.empty()) {
+		if (future_merge_scratch_.size() > 1)
+			box_merge::consolidate_clusters(future_merge_scratch_, future_meta_scratch_);
+		const size_t exact_n = out.exact_face_count;
+		out.faces.reserve(exact_n + future_merge_scratch_.size());
+		for (const FaceDetection &merged : future_merge_scratch_) {
+			bool covered_by_exact = false;
+			for (size_t e = 0; e < exact_n; ++e) {
+				if (box_merge::strictly_encloses(out.faces[e], merged)) {
+					covered_by_exact = true;
+					break;
+				}
+			}
+			if (!covered_by_exact)
+				out.faces.push_back(merged);
 		}
 	}
 

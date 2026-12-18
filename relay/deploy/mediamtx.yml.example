@@ -68,7 +68,17 @@ webrtc: no
 #         path: irl-clean
 
 paths:
-  # 1) Raw phone ingest path — automatically spawns deface-relay when phone starts streaming
+  # 1) Raw phone ingest path
+  #
+  # Deployment modes (choose ONE):
+  #   - Persistent mode (recommended for unstable cellular IRL):
+  #       Run `deface-relay.service` via systemd and comment out `runOnReady` below.
+  #       `deface-relay` stays running in-process across cellular drops, keeps the phone
+  #       Panic UI online (showing WAITING / RECONNECTING), and persists state to --state-file.
+  #   - On-demand mode (below, default for idle GPU power savings):
+  #       MediaMTX spawns `deface-relay` when `/irl-raw` publishes and stops it when offline.
+  #       Passing `--state-file` ensures active Panic Blackout and live tuning are preserved
+  #       atomically on disk across MediaMTX restarts (create `/var/lib/deface-relay` first).
   irl-raw:
     source: publisher
     # Phone publishes to:
@@ -101,6 +111,7 @@ paths:
       --http-bind 0.0.0.0
       --http-port 8090
       --http-token REPLACE_WITH_LONG_RANDOM_TOKEN
+      --state-file /var/lib/deface-relay/state.json
     runOnReadyRestart: yes
 
   # 2) Clean anonymized egress path — OBS subscribes ONLY here!

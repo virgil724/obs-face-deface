@@ -1,11 +1,16 @@
-# systemd service template for running deface-relay standalone (24/7) alongside MediaMTX.
+# systemd service template for running deface-relay in persistent mode alongside MediaMTX.
 #
-# When to use this unit vs MediaMTX `runOnReady`:
-#   - On-demand phone IRL stream (Moblin / IRL Pro connects & disconnects):
-#     Prefer MediaMTX `runOnReady` in relay/deploy/mediamtx.yml.example so GPU stays idle
-#     when you are offline.
-#   - Always-on RTSP camera / permanent relay / dedicated service managed by systemd:
-#     Use this unit!
+# Persistent (systemd) vs On-Demand (MediaMTX `runOnReady`):
+#   - Persistent mode (THIS UNIT — recommended for IRL cellular streaming):
+#     `deface-relay` stays online across cellular drops with an in-process reconnect loop
+#     and keeps the HTTP Panic UI reachable (showing WAITING / RECONNECTING instead of OFFLINE).
+#     Panic Blackout and live tuning are atomically persisted to `--state-file` so they survive
+#     both stream reconnects and full service restarts. Disable `runOnReady` in mediamtx.yml
+#     when using this unit.
+#   - On-demand mode (MediaMTX `runOnReady` in relay/deploy/mediamtx.yml.example):
+#     MediaMTX spawns `deface-relay` only while a publisher is connected (saving GPU power when
+#     offline) and stops it on disconnect. Pass `--state-file` in `runOnReady` as well so Panic
+#     Blackout and live tuning still persist across disconnects/restarts.
 #
 # Install:
 #   sudo cp relay/deploy/deface-relay.service /etc/systemd/system/
@@ -28,12 +33,14 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/deface-relay
+StateDirectory=deface-relay
 
 # Default parameters (override cleanly in /etc/default/deface-relay)
 Environment="LD_LIBRARY_PATH=/opt/deface-relay/lib:/usr/local/cuda/lib64:/usr/lib/x86_64-linux-gnu"
 Environment="DEFACE_INPUT=rtsp://127.0.0.1:8554/irl-raw"
 Environment="DEFACE_OUTPUT=rtsp://127.0.0.1:8554/irl-clean"
 Environment="DEFACE_MODEL=/opt/deface-relay/models/scrfd_10g.onnx"
+Environment="DEFACE_STATE_FILE=/var/lib/deface-relay/state.json"
 Environment="DEFACE_DETECT_RES=1280"
 Environment="DEFACE_CONFIDENCE=0.35"
 Environment="DEFACE_DELAY_MS=150"
@@ -66,7 +73,8 @@ ExecStart=/opt/deface-relay/deface-relay \
     --bitrate ${DEFACE_BITRATE} \
     --http-bind ${DEFACE_HTTP_BIND} \
     --http-port ${DEFACE_HTTP_PORT} \
-    --http-token ${DEFACE_HTTP_TOKEN}
+    --http-token ${DEFACE_HTTP_TOKEN} \
+    --state-file ${DEFACE_STATE_FILE}
 
 Restart=always
 RestartSec=2

@@ -12,6 +12,7 @@
 #include "frame-masker.hpp"
 #include "http-control.hpp"
 #include "relay-pipeline.hpp"
+#include "relay-state.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -19,6 +20,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -738,6 +741,351 @@ void test_ffmpeg_builders()
 	}
 }
 
+// =========================================================================
+// 5. Atomic State File, Reconnect Reset, & ffprobe Retry Tests
+// =========================================================================
+void test_state_persistence_and_reconnect()
+{
+	std::printf("[test] State persistence, stream reset & ffprobe retry...\n");
+
+	namespace fs = std::filesystem;
+	const fs::path tmp_dir = fs::temp_directory_path() / "deface_relay_unit_test_state";
+	std::error_code ec;
+	fs::remove_all(tmp_dir, ec);
+	fs::create_directories(tmp_dir, ec);
+
+	// 5a. Atomic state file round-trip + no leftover sibling .tmp files.
+	{
+		const fs::path state_path = tmp_dir / "state.json";
+		relay::PersistedState orig{};
+		orig.panic = true;
+		orig.config.confidence = 0.42f;
+		orig.config.mask_type = relay::MaskStyle::SolidCore;
+		orig.config.strength = 1.75f;
+		orig.config.mask_scale = 1.45f;
+		orig.config.adaptive_floor = false;
+		orig.config.hold_ms = 650;
+		orig.config.coast_ms = 2400;
+		orig.config.coast_damping = 0.35f;
+		orig.config.motion_tripwire = true;
+		orig.config.motion_threshold = 0.22f;
+		orig.config.motion_recovery_frames = 6;
+		orig.config.crowd_mode = false;
+		orig.config.cover_all_style = relay::CoverAllStyle::FastBlur;
+		orig.config.solid_color = {12, 34, 56, 255};
+		orig.config.panic_color = {99, 10, 20, 255};
+
+		std::string err;
+		CHECK(relay::save_state_file_atomic(state_path.string(), orig, err));
+		CHECK(fs::exists(state_path));
+
+		// Ensure no leftover .tmp files in directory.
+		size_t file_count = 0;
+		for (const auto &entry : fs::directory_iterator(tmp_dir)) {
+			(void)entry;
+			++file_count;
+		}
+		CHECK(file_count == 1);
+
+		relay::PersistedState loaded{};
+		CHECK(relay::load_state_file(state_path.string(), loaded, err) == relay::StateLoadResult::Loaded);
+		CHECK(loaded.panic == true);
+		CHECK(std::fabs(loaded.config.confidence - 0.42f) < 0.002f);
+		CHECK(loaded.config.mask_type == relay::MaskStyle::SolidCore);
+		CHECK(std::fabs(loaded.config.strength - 1.75f) < 0.002f);
+		CHECK(std::fabs(loaded.config.mask_scale - 1.45f) < 0.002f);
+		CHECK(loaded.config.adaptive_floor == false);
+		CHECK(loaded.config.hold_ms == 650);
+		CHECK(loaded.config.coast_ms == 2400);
+		CHECK(std::fabs(loaded.config.coast_damping - 0.35f) < 0.002f);
+		CHECK(loaded.config.motion_tripwire == true);
+		CHECK(std::fabs(loaded.config.motion_threshold - 0.22f) < 0.002f);
+		CHECK(loaded.config.motion_recovery_frames == 6);
+		CHECK(loaded.config.crowd_mode == false);
+		CHECK(loaded.config.cover_all_style == relay::CoverAllStyle::FastBlur);
+		CHECK(loaded.config.solid_color.r == 12 && loaded.config.solid_color.g == 34 &&
+		      loaded.config.solid_color.b == 56);
+		CHECK(loaded.config.panic_color.r == 99 && loaded.config.panic_color.g == 10 &&
+		      loaded.config.panic_color.b == 20);
+	}
+
+	// 5b. Missing state file returns NotFound; corrupt/truncated state file falls back cleanly.
+	{
+		relay::PersistedState defaults{};
+		defaults.panic = false;
+		defaults.config.confidence = 0.37f;
+		defaults.config.coast_ms = 1234;
+		std::string err;
+
+		CHECK(relay::load_state_file((tmp_dir / "does_not_exist.json").string(), defaults, err) ==
+		      relay::StateLoadResult::NotFound);
+		CHECK(!defaults.panic);
+		CHECK(defaults.config.coast_ms == 1234);
+
+		const fs::path corrupt_path = tmp_dir / "corrupt.json";
+		{
+			std::ofstream ofs(corrupt_path, std::ios::binary);
+			ofs << "{\"panic\": true, \"confidence\": 0.55"; // Truncated JSON (missing '}')
+		}
+		CHECK(relay::load_state_file(corrupt_path.string(), defaults, err) ==
+		      relay::StateLoadResult::CorruptOrIoError);
+		// Defaults must remain untouched after corrupt load!
+		CHECK(!defaults.panic);
+		CHECK(std::fabs(defaults.config.confidence - 0.37f) < 0.001f);
+		CHECK(defaults.config.coast_ms == 1234);
+
+		{
+			std::ofstream ofs(corrupt_path, std::ios::binary | std::ios::trunc);
+			ofs << "not json at all!!!";
+		}
+		CHECK(relay::load_state_file(corrupt_path.string(), defaults, err) ==
+		      relay::StateLoadResult::CorruptOrIoError);
+		CHECK(!defaults.panic);
+		CHECK(defaults.config.coast_ms == 1234);
+	}
+
+	// 5c. Stream reset preserves panic_, live_config_, and detector while enforcing fail-closed warmup.
+	{
+		constexpr uint32_t W = 160;
+		constexpr uint32_t H = 120;
+		constexpr uint64_t kStepNs = 33333333ULL;
+
+		auto mock_detector = [](const uint8_t *, int, int, std::vector<FaceDetection> &faces,
+					std::string &) -> bool {
+			FaceDetection d{};
+			d.cx = 0.5f;
+			d.cy = 0.5f;
+			d.width = 0.25f;
+			d.height = 0.30f;
+			d.score = 0.90f;
+			faces.push_back(d);
+			return true;
+		};
+
+		relay::PipelineConfig pcfg{};
+		pcfg.nominal_fps = 30.0f;
+		pcfg.target_delay_ms = 150; // 5 delay frames @ 30 fps
+		pcfg.initial_live.mask_type = relay::MaskStyle::Solid;
+		pcfg.initial_live.solid_color = {11, 22, 33, 255};
+		pcfg.initial_live.panic_color = {0, 0, 0, 255};
+
+		relay::RelayPipeline pipe(pcfg, mock_detector, "MockGPU");
+		CHECK(pipe.start());
+
+		auto in = make_solid_frame(W, H, 200, 200, 200);
+		std::vector<uint8_t> out(in.size(), 255);
+
+		// Warm up session #1 -> SAFE.
+		for (int i = 0; i <= 5; ++i) {
+			CHECK(pipe.process_frame(in.data(), out.data(), W, H, static_cast<uint64_t>(i) * kStepNs));
+			CHECK(pipe.wait_for_idle(1000));
+		}
+		CHECK(pipe.snapshot_telemetry().status_label == "SAFE");
+
+		// Arm panic and update live config before stream drop.
+		pipe.set_panic(true);
+		auto live = pipe.live_config();
+		live.confidence = 0.61f;
+		live.coast_ms = 2700;
+		pipe.update_live_config(live);
+
+		// Simulate disconnect + stream reset.
+		pipe.reset_stream_state(30.0f);
+		pipe.set_stream_state(relay::StreamState::Reconnecting, 2, 1000, "ingest EOF");
+
+		const auto recon_snap = pipe.snapshot_telemetry();
+		CHECK(pipe.is_panic());
+		CHECK(recon_snap.panic);
+		CHECK(recon_snap.reconnecting);
+		CHECK(recon_snap.stream_state == relay::StreamState::Reconnecting);
+		CHECK(recon_snap.status_label == "PANIC"); // Panic remains highest priority.
+		CHECK(recon_snap.active_provider == "MockGPU");
+		CHECK(std::fabs(pipe.live_config().confidence - 0.61f) < 0.005f);
+		CHECK(pipe.live_config().coast_ms == 2700);
+
+		// Reconnect session #2: panic stays active -> full blackout on every frame.
+		pipe.set_stream_state(relay::StreamState::Streaming, 0, 0, "");
+		CHECK(pipe.process_frame(in.data(), out.data(), W, H, 0));
+		CHECK(pipe.wait_for_idle(1000));
+		CHECK(pixel_equals(out, W, 5, 5, 0, 0, 0));
+		CHECK(pipe.snapshot_telemetry().panic);
+		CHECK(pipe.snapshot_telemetry().fail_closed); // Lookahead ring is still warming up!
+
+		// Disarm panic mid-warmup -> MUST STILL fail-closed until ring warms up (frames 1..4).
+		pipe.set_panic(false);
+		for (int i = 1; i < 5; ++i) {
+			CHECK(pipe.process_frame(in.data(), out.data(), W, H, static_cast<uint64_t>(i) * kStepNs));
+			CHECK(pipe.wait_for_idle(1000));
+			CHECK(pipe.snapshot_telemetry().fail_closed);
+			CHECK(pixel_equals(out, W, 5, 5, 0, 0, 0));
+		}
+		// Frame 5 finishes warmup -> SAFE again with preserved live_config!
+		CHECK(pipe.process_frame(in.data(), out.data(), W, H, 5ULL * kStepNs));
+		CHECK(pipe.wait_for_idle(1000));
+		CHECK(!pipe.snapshot_telemetry().fail_closed);
+		CHECK(pipe.snapshot_telemetry().status_label == "SAFE");
+		CHECK(pixel_equals(out, W, 5, 5, 200, 200, 200));
+
+		pipe.stop();
+	}
+
+	// 5d. HTTP control server remains reachable during RECONNECTING, persists panic/config,
+	//     and a restarted RelayPipeline restores them from disk before the first frame.
+	{
+		const fs::path http_state_path = tmp_dir / "http_state.json";
+		auto mock_detector = [](const uint8_t *, int, int, std::vector<FaceDetection> &, std::string &) -> bool {
+			return true;
+		};
+
+		{
+			relay::PipelineConfig pcfg{};
+			pcfg.nominal_fps = 30.0f;
+			pcfg.state_file_path = http_state_path.string();
+			relay::RelayPipeline pipe(pcfg, mock_detector, "Mock");
+			CHECK(pipe.start());
+			pipe.set_stream_state(relay::StreamState::Reconnecting, 3, 2000, "rtsp timeout");
+
+			relay::HttpControlConfig hcfg{};
+			hcfg.bind_address = "127.0.0.1";
+			hcfg.port = 0;
+			relay::HttpControlServer server(pipe, hcfg);
+			std::string err;
+			CHECK(server.start(err));
+			const uint16_t port = server.bound_port();
+			CHECK(port > 0);
+
+			// GET /api/status returns HTTP 200 with RECONNECTING status while offline.
+			const auto r_st = send_http_request(port, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+			CHECK(r_st.status == 200);
+			CHECK(r_st.body.find("\"status\":\"RECONNECTING\"") != std::string::npos);
+			CHECK(r_st.body.find("\"stream_state\":\"reconnecting\"") != std::string::npos);
+			CHECK(r_st.body.find("\"reconnecting\":true") != std::string::npos);
+			CHECK(r_st.body.find("\"reconnect_attempts\":3") != std::string::npos);
+
+			// Toggle panic ON and update config while offline.
+			const std::string p_body = "{\"enabled\":true}";
+			const auto r_p = send_http_request(
+				port, "POST /api/panic HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+				      "Content-Length: " +
+					      std::to_string(p_body.size()) + "\r\n\r\n" + p_body);
+			CHECK(r_p.status == 200);
+			CHECK(pipe.is_panic());
+
+			const std::string c_body = "{\"confidence\":0.48,\"coast_ms\":3100,\"mask_type\":\"pixelate\"}";
+			const auto r_c = send_http_request(
+				port, "POST /api/config HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+				      "Content-Length: " +
+					      std::to_string(c_body.size()) + "\r\n\r\n" + c_body);
+			CHECK(r_c.status == 200);
+
+			server.stop();
+			pipe.stop();
+		}
+
+		// Simulate process restart: load state file into a fresh RelayPipeline.
+		relay::PersistedState restored{};
+		std::string err;
+		CHECK(relay::load_state_file(http_state_path.string(), restored, err) == relay::StateLoadResult::Loaded);
+		CHECK(restored.panic == true);
+		CHECK(std::fabs(restored.config.confidence - 0.48f) < 0.005f);
+		CHECK(restored.config.coast_ms == 3100);
+		CHECK(restored.config.mask_type == relay::MaskStyle::Pixelate);
+
+		relay::PipelineConfig pcfg2{};
+		pcfg2.nominal_fps = 30.0f;
+		pcfg2.initial_live = restored.config;
+		pcfg2.initial_panic = restored.panic;
+		pcfg2.state_file_path = http_state_path.string();
+		relay::RelayPipeline pipe2(pcfg2, mock_detector, "Mock");
+		CHECK(pipe2.is_panic());
+		CHECK(pipe2.snapshot_telemetry().status_label == "PANIC");
+		CHECK(pipe2.live_config().coast_ms == 3100);
+	}
+
+	// 5e. ffprobe retry logic: portrait 1080x1920 & 720p60 recovery, bounded backoff, exhaustion & cancel.
+	{
+		relay::FfmpegConfig fcfg{};
+		fcfg.input_url = "rtsp://127.0.0.1:8554/irl-raw";
+		relay::ProbeRetryOptions ropts{};
+		ropts.max_attempts = 5;
+		ropts.initial_backoff_ms = 200;
+		ropts.max_backoff_ms = 500;
+
+		// Portrait 1080x1920 succeeds on attempt 3 after 2 transient failures.
+		int call_count = 0;
+		std::vector<uint32_t> sleeps;
+		relay::StreamProbeResult res{};
+		std::string err;
+		uint32_t used = 0;
+		const bool ok_portrait = relay::probe_stream_with_retry(
+			fcfg, res, err, ropts,
+			[&](const relay::FfmpegConfig &, relay::StreamProbeResult &out, std::string &e) -> bool {
+				++call_count;
+				if (call_count < 3) {
+					e = "rtsp 404 stream not ready";
+					return false;
+				}
+				out.width = 1080;
+				out.height = 1920;
+				out.fps = 30.0;
+				out.has_audio = true;
+				return true;
+			},
+			[&](uint32_t ms) -> bool {
+				sleeps.push_back(ms);
+				return true;
+			},
+			&used);
+		CHECK(ok_portrait);
+		CHECK(used == 3);
+		CHECK(res.width == 1080 && res.height == 1920);
+		CHECK(std::fabs(res.fps - 30.0) < 0.01);
+		CHECK(sleeps.size() == 2 && sleeps[0] == 200 && sleeps[1] == 400);
+
+		// 720p60 succeeds on attempt 4 and respects max_backoff_ms cap (200 -> 400 -> 500).
+		call_count = 0;
+		sleeps.clear();
+		const bool ok_720p60 = relay::probe_stream_with_retry(
+			fcfg, res, err, ropts,
+			[&](const relay::FfmpegConfig &, relay::StreamProbeResult &out, std::string &e) -> bool {
+				++call_count;
+				if (call_count < 4) {
+					e = "transient probe fail";
+					return false;
+				}
+				out.width = 1280;
+				out.height = 720;
+				out.fps = 60.0;
+				return true;
+			},
+			[&](uint32_t ms) -> bool {
+				sleeps.push_back(ms);
+				return true;
+			},
+			&used);
+		CHECK(ok_720p60);
+		CHECK(used == 4);
+		CHECK(res.width == 1280 && res.height == 720 && std::fabs(res.fps - 60.0) < 0.01);
+		CHECK(sleeps.size() == 3 && sleeps[0] == 200 && sleeps[1] == 400 && sleeps[2] == 500);
+
+		// Cancellation via sleep_fn stops immediately after attempt 1.
+		call_count = 0;
+		const bool ok_cancel = relay::probe_stream_with_retry(
+			fcfg, res, err, ropts,
+			[&](const relay::FfmpegConfig &, relay::StreamProbeResult &, std::string &e) -> bool {
+				++call_count;
+				e = "offline";
+				return false;
+			},
+			[](uint32_t) -> bool { return false; }, &used);
+		CHECK(!ok_cancel);
+		CHECK(call_count == 1);
+		CHECK(used == 1);
+	}
+
+	fs::remove_all(tmp_dir, ec);
+}
+
 } // namespace
 
 int main()
@@ -746,6 +1094,7 @@ int main()
 	test_relay_pipeline();
 	test_http_control();
 	test_ffmpeg_builders();
+	test_state_persistence_and_reconnect();
 
 	if (g_failures == 0) {
 		std::printf("ALL RELAY TESTS PASSED\n");
